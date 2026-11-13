@@ -36,14 +36,15 @@ for (const port of getHarnessConfig().ports) {
     expect(status.mac).toMatch(/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i);
     expect(status.uptimeMs).toEqual(expect.any(Number));
     expect(status.espNow).toEqual(expect.objectContaining({
-      connected: expect.any(Boolean),
+      configured: expect.any(Boolean),
       peerMac: expect.any(String)
     }));
 
     const config = await requestConsoleApi<any>(port, "api config");
     expect(config.deviceId).toBe(status.deviceId);
-    expect(config.apPassword).toBe("***");
-    expect(config.staPassword).toBe("***");
+    // Passwords are exported in plaintext (required for backup/restore)
+    expect(typeof config.apPassword).toBe("string");
+    expect(typeof config.staPassword).toBe("string");
 
     const originalThresholds = {
       triggerDelta: config.triggerDelta,
