@@ -1,8 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 const DEFAULTS = {
-  MTB_GATE_SERIAL_PORTS: "/dev/ttyACM0,/dev/ttyACM1",
   MTB_GATE_BAUD: "115200",
   MTB_GATE_BASE_URL: "http://192.168.4.1",
   MTB_GATE_SERIAL_TIMEOUT_MS: "15000",
@@ -68,9 +67,20 @@ export function envCsv(name: string, fallback: string): string[] {
     .filter(Boolean);
 }
 
+function discoverGatePorts() {
+  const directory = "/dev/serial/by-id";
+  if (!existsSync(directory)) return [];
+
+  return readdirSync(directory)
+    .filter((name) => name.startsWith("usb-Espressif_"))
+    .sort()
+    .map((name) => resolve(directory, name));
+}
+
 export function getDeviceTestConfig() {
+  const configuredPorts = envString("MTB_GATE_SERIAL_PORTS");
   return {
-    ports: envCsv("MTB_GATE_SERIAL_PORTS", DEFAULTS.MTB_GATE_SERIAL_PORTS),
+    ports: configuredPorts !== undefined ? envCsv("MTB_GATE_SERIAL_PORTS", "") : discoverGatePorts(),
     baud: envNumber("MTB_GATE_BAUD", Number(DEFAULTS.MTB_GATE_BAUD)),
     baseUrl: envString("MTB_GATE_BASE_URL", DEFAULTS.MTB_GATE_BASE_URL)!,
     connectCommand: envString("MTB_GATE_CONNECT_CMD"),

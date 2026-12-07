@@ -22,7 +22,7 @@ Content-Type: application/json
 
 | Field | Type | Required | Constraints |
 |-------|------|----------|-------------|
-| `apPassword` | string | No | Empty string (open AP) or ≥8 characters |
+| `apPassword` | string | No | Empty string (open AP) or 8–63 bytes |
 | `staSsid` | string | No | Station network to join (empty = don't join) |
 | `staPassword` | string | No | Station password |
 | `wifiChannel` | number | No | 1–13; used by both the AP and ESP-Now |
@@ -41,7 +41,7 @@ Omitted fields are left unchanged.
 
 ```json
 {
-  "error": "apPassword must be empty or >=8 chars"
+  "error": "apPassword must be empty or 8-63 bytes"
 }
 ```
 

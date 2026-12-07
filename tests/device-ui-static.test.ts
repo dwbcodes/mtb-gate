@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 
 const root = process.cwd();
@@ -66,7 +67,7 @@ describe("device UI static contract", () => {
     assert.equal(html.match(/<h2>Network Status<\/h2>/g)?.length, 1);
   });
 
-  it("exposes a read-only LittleFS file browser under Monitor", () => {
+  it("exposes archive browsing, deletion, and retention settings", () => {
     const html = readUiFile("index.html");
     const js = readUiFile("main.js");
     const firmware = readFileSync(join(root, "firmware/gate/src/main.cpp"), "utf8");
@@ -82,9 +83,13 @@ describe("device UI static contract", () => {
     assert.match(firmware, /#include <LittleFS\.h>/);
     assert.match(firmware, /void handleGetFiles\(\)/);
     assert.match(firmware, /void handleGetFileView\(\)/);
-    assert.match(firmware, /server\.on\("\/api\/files", HTTP_GET, handleGetFiles\)/);
-    assert.match(firmware, /server\.on\("\/api\/files\/view", HTTP_GET, handleGetFileView\)/);
-    assert.doesNotMatch(firmware, /server\.on\("\/api\/files", HTTP_POST/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/files", HTTP_GET, handleGetFiles\)/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/files\/view", HTTP_GET, handleGetFileView\)/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/files", HTTP_DELETE, handleDeleteFile\)/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/files\/download", HTTP_GET, handleDownloadFile\)/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/config\/storage", HTTP_PUT, handlePutStorageConfig\)/);
+    assert.match(html, /id="page-config-storage"/);
+    assert.match(html, /id="deleteSelectedFiles"/);
   });
 
   it("serves an embedded user guide page under Monitor", () => {
@@ -104,7 +109,7 @@ describe("device UI static contract", () => {
     assert.match(firmware, /server\.on\("\/docs\/USER_GUIDE\.md", HTTP_GET, handleDocsUserGuide\)/);
   });
 
-  it("keeps browser calibration retired while preserving trigger delta config", () => {
+  it("keeps legacy pressure sensor controls out of the UI", () => {
     const html = readUiFile("index.html");
     const js = readUiFile("main.js");
 
@@ -135,6 +140,7 @@ describe("device UI static contract", () => {
     assert.match(html, /data-peer-command="\/api\/peer\/ping"/);
     assert.match(html, /data-peer-command="\/api\/peer\/sync"/);
     assert.match(html, /data-peer-command="\/api\/peer\/riders\/sync"/);
+    assert.match(html, /data-peer-command="\/api\/firmware\/status" data-peer-method="GET">Get Firmware/);
     assert.doesNotMatch(html, /data-peer-command="\/api\/peer\/calibrate"/);
     assert.doesNotMatch(html, /Check Clock/);
     assert.doesNotMatch(html, /id="checkClockBtn"/);
@@ -142,18 +148,19 @@ describe("device UI static contract", () => {
     assert.doesNotMatch(js, /fetch\(url,/);
     assert.doesNotMatch(js, /function checkPeerClock/);
     assert.doesNotMatch(js, /checkClockBtn/);
-    assert.match(js, /fetch\(endpoint, \{ method: 'POST' \}\)/);
-    assert.match(firmware, /server\.on\("\/api\/peer\/ping", HTTP_POST, handlePostPeerPing\)/);
-    assert.match(firmware, /server\.on\("\/api\/peer\/sync", HTTP_POST, handlePostPeerSync\)/);
-    assert.doesNotMatch(firmware, /server\.on\("\/api\/peer\/calibrate"/);
-    assert.match(firmware, /server\.on\("\/api\/peer\/riders\/sync", HTTP_POST, handlePostPeerRidersSync\)/);
+    assert.match(js, /const method = button\?\.dataset\.peerMethod \|\| 'POST'/);
+    assert.match(js, /fetch\(endpoint, \{ method, cache: 'no-store' \}\)/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/peer\/ping", HTTP_POST, handlePostPeerPing\)/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/peer\/sync", HTTP_POST, handlePostPeerSync\)/);
+    assert.doesNotMatch(firmware, /registerGateApi\(server, "\/api\/peer\/calibrate"/);
+    assert.match(firmware, /registerGateApi\(server, "\/api\/peer\/riders\/sync", HTTP_POST, handlePostPeerRidersSync\)/);
   });
 
   it("makes peer rider sync wait for peer roster validation", () => {
     const firmware = readFileSync(join(root, "firmware/gate/src/main.cpp"), "utf8");
 
     assert.match(firmware, /RiderSyncAck = 8/);
-    assert.match(firmware, /sendRiderSyncAck\(mac\)/);
+    assert.match(firmware, /sendRiderSyncAck\(packet\.mac\)/);
     assert.match(firmware, /pendingRiderSyncChecksum = riderRosterChecksum\(\)/);
     assert.match(firmware, /while \(!pendingRiderSyncValidated/);
     assert.match(firmware, /doc\["validated"\] = pendingRiderSyncValidated/);
@@ -164,13 +171,16 @@ describe("device UI static contract", () => {
     const firmware = readFileSync(join(root, "firmware/gate/src/main.cpp"), "utf8");
 
     assert.match(firmware, /ClockSyncAck = 9/);
-    assert.match(firmware, /CLOCK_SYNC_ACCEPTABLE_DIFF_MS = 25/);
-    assert.match(firmware, /sendClockSyncAck\(mac, rttMs\)/);
-    assert.match(firmware, /while \(!pendingClockSyncConfirmed/);
+    assert.match(firmware, /sendClockSyncAck\(mac, payload->timestampMs2\)/);
+    assert.match(firmware, /peerClockDifferenceWithinTolerance\(acknowledgement\.differenceMs\)/);
     assert.match(firmware, /doc\["initial"\]\.to<JsonObject>\(\)/);
     assert.match(firmware, /doc\["update"\]\.to<JsonObject>\(\)/);
     assert.match(firmware, /doc\["confirmation"\]\.to<JsonObject>\(\)/);
     assert.match(firmware, /sendJson\(acceptable \? 200 : 504, payload\)/);
+
+    const clockStatusHandlers = firmware.slice(firmware.indexOf("void handlePostPeerClock()"),
+      firmware.indexOf("void handlePostPeerRidersSync()"));
+    assert.equal([...clockStatusHandlers.matchAll(/addReportedClockState\(doc, "peerClockSynced", "peerClockOffset"\)/g)].length, 2);
   });
 
   it("backup export redacts passwords and restore covers all restorable fields", () => {
@@ -178,28 +188,22 @@ describe("device UI static contract", () => {
     const html = readUiFile("index.html");
     const firmware = readFileSync(join(root, "firmware/gate/src/main.cpp"), "utf8");
 
-    // Export: passwords are included in plaintext (not redacted)
-    assert.match(firmware, /doc\["apPassword"\] = config\.apPassword/);
-    assert.match(firmware, /doc\["staPassword"\] = config\.staPassword/);
+    // HTTP export masks secrets, but a private USB backup can include them.
+    assert.match(firmware, /doc\["apPassword"\] = includePasswords \? config\.apPassword : "\*\*\*"/);
+    assert.match(firmware, /doc\["staPassword"\] = includePasswords \? config\.staPassword : "\*\*\*"/);
+    assert.match(firmware, /printApiResponse\(configJson\(true\)\)/);
 
-    // Restore: passwords always applied (no masked-value guard)
-    assert.match(js, /wifiPayload\.apPassword = config\.apPassword/);
-    assert.match(js, /wifiPayload\.staPassword = config\.staPassword/);
-    assert.doesNotMatch(js, /apPassword !== '\*\*\*'/);
+    // Restore older backups with real passwords and skip masked values.
+    assert.match(js, /config\.apPassword !== '\*\*\*'\) wifiPayload\.apPassword = config\.apPassword/);
+    assert.match(js, /config\.staPassword !== '\*\*\*'\) wifiPayload\.staPassword = config\.staPassword/);
 
     // Restore: covers wifi settings
     assert.match(js, /wifiPayload\.staSsid = config\.staSsid/);
     assert.match(js, /wifiPayload\.wifiChannel = config\.wifiChannel/);
 
-    // Restore: covers sensor calibration and countdown
+    // Restore: covers the legacy pressure sensor field and countdown
     assert.match(js, /timePayload\.triggerDelta = config\.triggerDelta/);
     assert.match(js, /timePayload\.countdownSeconds = config\.countdownSeconds/);
-
-    // Restore: covers wheel track settings (field name mapping: export vs API)
-    assert.match(js, /wheelPayload\.enabled = config\.dualTriggerEnabled/);
-    assert.match(js, /wheelPayload\.timeoutMs = config\.wheelTrackTimeoutMs/);
-    assert.match(js, /wheelPayload\.officialTrigger = config\.officialTrigger/);
-    assert.match(js, /\/api\/config\/wheeltrack/);
 
     // Restore: covers gate identity (deviceLabel is derived, not restored)
     assert.match(js, /macPayload\.gateNumber = config\.gateNumber/);
@@ -210,6 +214,32 @@ describe("device UI static contract", () => {
     assert.match(html, /id="downloadConfig"/);
     assert.match(html, /id="restoreConfigFile"/);
     assert.match(html, /Backup.*Restore|Restore.*Backup/);
+  });
+
+  it("includes the false start penalty in the displayed total", () => {
+    class Element {
+      children: Element[] = [];
+      style = {};
+      textContent = "";
+      appendChild(child: Element) { this.children.push(child); }
+    }
+
+    const js = readUiFile("main.js");
+    const start = js.indexOf("function renderAttemptCard(");
+    const end = js.indexOf("async function stopRun()", start);
+    assert.ok(start >= 0 && end > start);
+    const render = runInNewContext(js.slice(start, end) + "\nrenderAttemptCard;", {
+      document: { createElement: () => new Element() }
+    }) as (name: string, status: string, reaction: number, course: number, penalty: boolean) => Element;
+    const metrics = (falseStart: boolean, reactionMs: number) => Object.fromEntries(
+      render("Rider", "Finished", reactionMs, 3250, falseStart).children[1].children.map(
+        ({ children: [label, value] }) => [label.textContent, value.textContent]
+      )
+    );
+
+    assert.equal(metrics(true, -250).Penalty, "+5.000s");
+    assert.equal(metrics(true, -250).Total, "8.250s");
+    assert.equal(metrics(false, 250).Total, "3.500s");
   });
 
   it("links only to API documentation routes served by firmware", () => {

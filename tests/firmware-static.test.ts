@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 
 const root = process.cwd();
 
@@ -10,6 +11,31 @@ function readFirmware() {
 }
 
 describe("firmware static contract", () => {
+  it("reports only fresh, in-tolerance peer clock acknowledgments", (t) => {
+    const result = spawnSync(process.env.CXX || "c++", [
+      "-std=c++17", "-fsyntax-only", "-I", join(root, "firmware/shared/include"), "-x", "c++", "-"
+    ], {
+      encoding: "utf8",
+      input: `
+        #include "finish_timing.h"
+        static_assert(peerClockAcknowledgementIsCurrent(1000, 900, 2));
+        static_assert(peerClockAcknowledgementIsCurrent(1000, 900, -25));
+        static_assert(!peerClockAcknowledgementIsCurrent(1000, 900, 26));
+        static_assert(!peerClockAcknowledgementIsCurrent(1000, 900, -26));
+        static_assert(!peerClockAcknowledgementIsCurrent(1000, 0, 0));
+        static_assert(peerClockAcknowledgementIsCurrent(60999, 1000, 0));
+        static_assert(!peerClockAcknowledgementIsCurrent(61000, 1000, 0));
+        static_assert(peerClockAcknowledgementIsCurrent(4, UINT32_MAX - 5, 0));
+      `
+    });
+    if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+      t.skip("C++ compiler unavailable");
+      return;
+    }
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+  });
+
   it("allows NFC re-scan handling while a run is active", () => {
     const firmware = readFirmware();
 
@@ -31,12 +57,13 @@ describe("firmware static contract", () => {
     assert.doesNotMatch(firmware, /activeRun->status = RunStatus::Cancelled;/);
   });
 
-  it("stamps line2 timing from the firmware start-gate sensor path", () => {
+  it("timestamps GO at the buzzer and saves a captured finish before acknowledging it", () => {
     const firmware = readFirmware();
-
-    assert.match(firmware, /if \(config\.dualTriggerEnabled && run->line2TriggeredAtMs == 0/);
-    assert.match(firmware, /queue\.stampLine2\(run->runId, now\);/);
-    assert.match(firmware, /eventStore\.logEvent\("line2_triggered", run->runId, run->riderId, now\);/);
-    assert.match(firmware, /metrics\["launchMs"\] = \(long\)\(run->line2TriggeredAtMs - run->startTriggeredAtMs\);/);
+    const countdown = firmware.slice(firmware.indexOf("if (run->status == RunStatus::Countdown)"));
+    assert.match(countdown, /const unsigned long goAtMs = buzzerTone\(2000, 2000\);/);
+    assert.match(countdown, /queue\.updateStatus\(run->runId, RunStatus::AwaitingStart, goAtMs\);/);
+    assert.match(firmware, /run->finishTriggeredAtMs = report\.crossedAtMs;/);
+    assert.match(firmware, /if \(!eventStore\.logRunSummary\(\*run, falseStartDetected\)\)/);
+    assert.match(firmware, /if \(!applyFinishReport\(packet\)\) continue;\s*packet\.report\.type = EspNowMsgType::FinishAck;/);
   });
 });

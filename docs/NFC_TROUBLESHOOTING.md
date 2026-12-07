@@ -91,8 +91,8 @@ The PN532's I2C address is **0x24**. The firmware probes 0x24 before initializin
 2. Check the browser console for JavaScript errors
 3. Refresh the page
 
-### Issue: NFC works but the sensor misbehaves during runs
-This is expected behavior being managed: I2C transactions corrupt ESP32-C3 ADC reads, so the firmware suspends NFC polling during calibration and active runs (and calls `Wire.end()` at boot if no reader is detected). Re-scan cancellation is unavailable mid-run — use the web UI stop button instead.
+### Issue: A rider tag does not scan during a run
+The start gate reads rider tags while idle. Use the web UI Stop button to end an active run.
 
 ## Testing NFC Detection
 

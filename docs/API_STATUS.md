@@ -43,7 +43,6 @@ No body required.
       "status": "OnCourse",
       "metrics": {
         "reactionMs": 640,
-        "launchMs": null,
         "courseMs": null
       }
     }
@@ -64,8 +63,10 @@ No body required.
 | `apIp` | string | AP IP: `192.168.4.<gateNumber>` |
 | `staSsid` | string | Configured station network (empty if not configured) |
 | `staIp` | string | Station IP (`0.0.0.0` if not connected) |
+| `gateNumber` | number | Local gate number |
+| `gateConsoles[]` | array | Console navigation entries. Each includes a gate number and an IPv4 address when the console can be linked. |
 | `startThreshold` / `finishThreshold` / `line2Threshold` | number | Legacy absolute thresholds; not the active trigger path |
-| `triggerDelta` | number | Active trigger delta (volts from rolling baseline) |
+| `triggerDelta` | number | Legacy pressure sensor setting retained for backup compatibility |
 | `espNow.configured` | boolean | `true` once a peer MAC is set (manually or by auto-discovery) |
 | `espNow.peerMac` | string | Peer gate MAC |
 | `espNow.lastRttMs` | number | Last measured clock-sync round-trip (start gate only) |

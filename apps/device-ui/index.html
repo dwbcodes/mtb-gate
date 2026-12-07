@@ -2,28 +2,31 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#f6f8fa">
     <title>MTB Gate</title>
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
     <div class="app-shell">
       <header class="topbar">
-        <a href="#results" class="brand" data-page="results">
-          <span>MTB Gate</span>
-          <small id="navDeviceId">Loading...</small>
+        <a href="#results" class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">MTB Gate<small id="navDeviceId"></small></span>
         </a>
         <div class="topbar-status">
-          <span id="topRole">Unknown gate</span>
           <strong id="topConnection">Checking...</strong>
         </div>
+        <nav id="gateConsoles" class="topbar-gates" aria-label="Gate consoles" hidden></nav>
+        <button type="button" id="menuToggle" class="menu-toggle"
+          popovertarget="primaryNav" aria-controls="primaryNav">Menu</button>
       </header>
 
-      <aside class="app-nav" aria-label="Primary navigation">
+      <nav class="app-nav" id="primaryNav" aria-label="Primary navigation">
         <div class="nav-groups">
           <div class="nav-group">
             <div class="nav-heading">Monitor</div>
-            <a href="#results" class="nav-link active" data-page="results">Results</a>
+            <a href="#results" class="nav-link" data-page="results" aria-current="page">Results</a>
             <a href="#riders" class="nav-link" data-page="riders" data-start-only>Riders</a>
             <a href="#files" class="nav-link" data-page="files">Files</a>
             <a href="#guide" class="nav-link" data-page="guide">User Guide</a>
@@ -32,6 +35,8 @@
             <div class="nav-heading">Configuration</div>
             <a href="#config-network" class="nav-link" data-page="config-network">Network</a>
             <a href="#config-gate" class="nav-link" data-page="config-gate">Gate Config</a>
+            <a href="#config-storage" class="nav-link" data-page="config-storage">Storage</a>
+            <a href="#config-firmware" class="nav-link" data-page="config-firmware">Firmware</a>
             <a href="#config-reset" class="nav-link" data-page="config-reset">Reset</a>
           </div>
           <div class="nav-group">
@@ -40,16 +45,28 @@
             <a href="#peer-tools" class="nav-link" data-page="peer-tools" data-start-only>Peer Tools</a>
           </div>
         </div>
-      </aside>
+      </nav>
 
       <main>
 
         <!-- RESULTS PAGE -->
         <div id="page-results" class="page active">
           <section class="headline">
-            <p class="kicker">MTB Gate Control Panel</p>
-            <h1 id="deviceLabel">Gate Control</h1>
-            <p id="deviceRole">Configuration and monitoring</p>
+            <div>
+              <p id="deviceLabel" class="gate-label">Gate Control</p>
+              <h1>Run results</h1>
+              <p class="headline-help" data-start-only>Swipe a rider tag to start a timed attempt.</p>
+            </div>
+            <div class="headline-telemetry">
+              <div data-start-only>
+                <span>Peer latency</span>
+                <strong id="resultRtt">—</strong>
+              </div>
+              <div>
+                <span>Wi-Fi channel</span>
+                <strong id="resultChannel">—</strong>
+              </div>
+            </div>
           </section>
 
           <section class="notice" id="roleNotice" hidden>
@@ -60,17 +77,20 @@
           <section class="card">
             <div class="section-head">
               <h2>Recent Attempts</h2>
-              <div style="display:flex;gap:8px;align-items:center;">
-                <span id="resultsAutoRefreshLabel" style="font-size:0.8em;color:var(--muted);">Auto-refreshing</span>
+              <div class="section-actions">
+                <span id="resultsAutoRefreshLabel" class="refresh-label">Auto-refreshing</span>
                 <button id="deleteAllResultsBtn" class="btn-danger btn-small" data-start-only>Delete All</button>
               </div>
             </div>
-            <p style="color: var(--muted); font-size: 0.85em; margin-bottom: 12px;">
-              <strong>Gate Time</strong> = GO signal to crossing the start line.
-              <strong>Course</strong> = start line to finish line.
-              <strong>Total</strong> = official time (course only if penalised, GO-to-finish otherwise).
-              <strong>Potential</strong> = best possible time without penalty.
-            </p>
+            <details class="timing-guide">
+              <summary>Timing definitions</summary>
+              <dl>
+                <dt>Gate Time</dt><dd>GO signal to crossing the start line.</dd>
+                <dt>Course</dt><dd>Start line to finish line.</dd>
+                <dt>Total</dt><dd>GO to finish, or course time plus the false-start penalty.</dd>
+                <dt>Potential</dt><dd>Best possible time without the penalty.</dd>
+              </dl>
+            </details>
             <div id="attempts" class="attempts"></div>
           </section>
 
@@ -92,8 +112,8 @@
         <div id="page-files" class="page">
           <section class="card">
             <div class="section-head">
-              <h2>Files</h2>
-              <button id="refreshFiles" class="btn-secondary">Refresh</button>
+              <h2 id="filesHeading">Files</h2>
+              <button id="refreshFiles" type="button" class="btn-secondary">Refresh</button>
             </div>
             <div class="file-path-row">
               <label>
@@ -103,8 +123,35 @@
               <button id="browseFilePath" class="btn-secondary">Browse</button>
             </div>
             <div id="fileBreadcrumbs" class="file-breadcrumbs" aria-label="Current path"></div>
-            <p id="filesMessage" class="inline-message"></p>
-            <div id="fileList" class="file-list"></div>
+            <div class="file-toolbar">
+              <div>
+                <label for="fileFilter">Filter this folder</label>
+                <input type="search" id="fileFilter" placeholder="File or folder name">
+              </div>
+              <div>
+                <label for="fileSort">Sort by</label>
+                <select id="fileSort">
+                  <option value="name">Name</option>
+                  <option value="date">Newest first</option>
+                  <option value="size">Largest first</option>
+                </select>
+              </div>
+              <button id="deleteSelectedFiles" type="button" class="btn-danger" disabled>Delete selected</button>
+            </div>
+            <p id="filesMessage" class="inline-message" role="status"></p>
+            <p class="inline-message">You can delete archived session files and folders.</p>
+            <div class="file-table-region" role="region" aria-labelledby="filesHeading" tabindex="0">
+              <table class="file-table" aria-label="Folder contents">
+                <thead><tr>
+                  <th scope="col"><input type="checkbox" id="selectAllFiles" aria-label="Select all deletable items in this view" disabled></th>
+                  <th scope="col">Name</th>
+                  <th scope="col">Modified</th>
+                  <th scope="col">Size</th>
+                  <th scope="col">Actions</th>
+                </tr></thead>
+                <tbody id="fileList"></tbody>
+              </table>
+            </div>
           </section>
 
           <section class="card">
@@ -136,21 +183,19 @@
               <h2>Rider Registration</h2>
               <button id="tapNfc" class="btn-primary">Tap NFC</button>
             </div>
-            <p style="color: var(--muted); font-size: 0.9em; margin-bottom: 12px;">
-              Tap a new NFC tag to register a rider for the day
-            </p>
-            <p id="nfcStatus" style="color: var(--accent); font-size: 0.85em; font-weight: 600;">Ready</p>
+            <p class="card-copy">Tap a new NFC tag to register a rider.</p>
+            <p id="nfcStatus" class="nfc-status" role="status">Ready</p>
+          </section>
 
-            <hr style="border: none; border-top: 1px solid var(--border); margin: 16px 0;">
-
+          <section class="card">
             <div class="section-head">
-              <h3 style="margin: 0; font-size: 1em;">Registered Riders</h3>
-              <div style="display: flex; gap: 8px;">
+              <h2>Registered Riders</h2>
+              <div class="section-actions">
                 <button id="refreshRiders" class="btn-secondary">Refresh</button>
                 <button id="deleteAllRidersBtn" class="btn-danger">Delete All</button>
               </div>
             </div>
-            <div id="rosterList" class="roster" style="margin-top: 12px;"></div>
+            <div id="rosterList" class="roster"></div>
           </section>
         </div>
 
@@ -201,16 +246,24 @@
               <input type="text" id="apSsid" readonly>
             </label>
             <label>
-              <span>Access Point Password (8+ chars, or empty for open)</span>
-              <input type="password" id="apPassword" placeholder="••••••••">
+              <span>New Access Point Password (leave blank to keep the current password)</span>
+              <input type="password" id="apPassword" autocomplete="new-password" maxlength="63">
+            </label>
+            <label class="wifi-open-option">
+              <input type="checkbox" id="openAccessPoint">
+              <span>Run the access point without a password</span>
             </label>
             <label>
               <span>Station Network SSID (optional)</span>
               <input type="text" id="staSsid" placeholder="Leave empty to skip">
             </label>
             <label>
-              <span>Station Password</span>
-              <input type="password" id="staPassword" placeholder="••••••••">
+              <span>New Station Password (leave blank to keep it for the current SSID)</span>
+              <input type="password" id="staPassword" autocomplete="new-password">
+            </label>
+            <label class="wifi-open-option">
+              <input type="checkbox" id="clearStationPassword">
+              <span>Join the station network without a password</span>
             </label>
             <label>
               <span>Wi-Fi Channel (1–13)</span>
@@ -259,31 +312,62 @@
             <p id="peerMessage" style="font-size: 0.85em; margin-top: 8px; color: var(--accent);"></p>
           </section>
 
-          <section class="card">
-            <h2>Wheel Track</h2>
-            <p style="color:var(--muted);font-size:0.85em;margin-bottom:12px;">
-              Detects both wheels crossing the sensor. Measures crossing time
-              and flags wheel lifts when no second trigger arrives within the timeout.
-            </p>
-            <label class="checkbox-label">
-              <input type="checkbox" id="dualTriggerEnabled">
-              <span>Enable dual-trigger detection</span>
-            </label>
-            <label>
-              <span>Second-wheel timeout (ms)</span>
-              <input type="number" id="wheelTrackTimeout" min="500" max="10000" step="100" value="3000">
-            </label>
-            <label>
-              <span>Official trigger</span>
-              <select id="officialTrigger">
-                <option value="first">First wheel (front)</option>
-                <option value="second">Second wheel (rear)</option>
-              </select>
-            </label>
-            <button class="btn-save" id="saveWheelTrackConfig">Save Wheel Track Settings</button>
-            <p id="wheelTrackMessage" style="font-size:0.85em;margin-top:8px;color:var(--accent);"></p>
-          </section>
 
+        </div>
+
+        <div id="page-config-storage" class="page">
+          <section class="card">
+            <h2 id="storageHeading">Storage</h2>
+            <form id="storageForm" aria-labelledby="storageHeading">
+              <label for="retentionDays">Delete archived sessions after (days)</label>
+              <input type="number" id="retentionDays" name="retentionDays" min="0" max="3650" step="1" value="0"
+                aria-describedby="retentionHelp retentionSource" required disabled>
+              <p id="retentionSource" class="inline-message" role="status"></p>
+              <p id="retentionHelp" class="inline-message">Enter 0 to turn off age-based cleanup. The gate keeps its current session and archives with unknown dates.</p>
+              <p id="storageClockStatus" class="inline-message">Checking gate clock…</p>
+              <button id="saveStorageConfig" type="submit" class="btn-save" disabled>Save storage settings</button>
+              <p id="storageMessage" class="inline-message" role="status"></p>
+            </form>
+          </section>
+        </div>
+
+        <div id="page-config-firmware" class="page">
+          <section class="card">
+            <div class="section-head">
+              <h2 id="firmwareHeading">Firmware</h2>
+              <button id="firmwareRefresh" type="button" class="btn-secondary">Refresh</button>
+            </div>
+            <p class="inline-message" data-start-only>Select the Start Gate to upload firmware, or another gate to update all gates.</p>
+            <table class="firmware-table" aria-labelledby="firmwareHeading">
+              <thead>
+                <tr>
+                  <th scope="col">Gate</th>
+                  <th scope="col">Running firmware</th>
+                  <th scope="col">Proposed firmware</th>
+                  <th scope="col">Status</th>
+                </tr>
+              </thead>
+              <tbody id="firmwareGates">
+                <tr><td colspan="4">Loading firmware versions…</td></tr>
+              </tbody>
+            </table>
+            <div id="firmwareProgressStorage" hidden>
+              <div class="firmware-action-progress" hidden>
+                <progress id="firmwareDeployProgress" aria-label="Updating all gates" max="100"></progress>
+                <span aria-hidden="true"></span>
+              </div>
+              <div class="firmware-action-progress" hidden>
+                <progress id="firmwareUploadProgress" aria-label="Updating the Start Gate" max="100"></progress>
+                <span aria-hidden="true"></span>
+              </div>
+            </div>
+            <input id="firmwarePackage" type="file" accept=".mtb" aria-label="Signed firmware package (.mtb)" hidden>
+            <p id="firmwareMessage" class="inline-message" role="status"></p>
+            <div class="firmware-actions" data-start-only>
+              <button id="firmwareRetry" type="button" class="btn-secondary" hidden>Retry update</button>
+              <button id="firmwarePause" type="button" class="btn-secondary" hidden>Pause update</button>
+            </div>
+          </section>
         </div>
 
         <!-- RESET PAGE -->
@@ -357,9 +441,7 @@
             <button id="testStatus" class="btn-test">GET /api/status</button>
             <button id="testRiders" class="btn-test">GET /api/riders</button>
             <button id="testPing" class="btn-test">POST /api/ping</button>
-            <pre id="apiTestResult" style="background: rgba(0,0,0,0.3); padding: 12px; border-radius: 8px;
-              overflow-x: auto; font-size: 0.82em; display: none; margin-top: 12px; white-space: pre-wrap;
-              word-break: break-all;"></pre>
+            <pre id="apiTestResult" class="command-output"></pre>
           </section>
         </div>
 
@@ -392,14 +474,13 @@
 
             <div class="quick-action-grid peer-command-grid">
               <button class="btn-primary" data-peer-command="/api/peer/test">Test Connection</button>
+              <button class="btn-secondary" type="button" data-peer-command="/api/firmware/status" data-peer-method="GET">Get Firmware</button>
               <button class="btn-secondary" data-peer-command="/api/peer/ping">Ping / Discover</button>
 
               <button class="btn-secondary" data-peer-command="/api/peer/sync">Clock Sync</button>
               <button class="btn-secondary" data-peer-command="/api/peer/riders/sync">Sync Riders</button>
             </div>
-            <pre id="peerResult" style="background: rgba(0,0,0,0.3); padding: 12px; border-radius: 8px;
-              overflow-x: auto; font-size: 0.82em; display: none; margin-top: 12px; white-space: pre-wrap;
-              word-break: break-all;"></pre>
+            <pre id="peerResult" class="command-output"></pre>
           </section>
 
           <section class="card">

@@ -11,7 +11,7 @@
 
 GPIO 5 avoids conflicts with:
 - I2C for the NFC reader (GPIO 8 = SDA, GPIO 10 = SCL)
-- The pressure sensor ADC input (GPIO 4)
+- The optical beam input (GPIO4)
 
 ## Sound Patterns
 
@@ -24,9 +24,5 @@ Driven via the ESP32 LEDC PWM peripheral (channel 0), not the Arduino `tone()` A
 | Countdown seconds 5–1 | 1000 Hz, 200 ms each |
 | GO | 2000 Hz, 2000 ms |
 | Finish received | 1500 Hz, 500 ms |
-| Calibration start | 800 Hz, 300 ms |
-| Calibration "press the tube now" | 3 × 1200 Hz, 150 ms (peer prompt: 2 × 1000 Hz) |
-| Calibration success | Rising two-tone: 800 Hz then 1200 Hz |
-| Calibration failure | Low 400 Hz, 500 ms |
 
 The buzzer is forced off (`buzzerOff()`) when a run is cancelled or deleted so a GO tone never outlives its run.

@@ -108,15 +108,13 @@ curl -X PUT $GATE/config/mac \
   -d '{"peerMac":""}'
 ```
 
-## Sensor Calibration
+## Timing
 
-Guided calibration runs via the serial `calibrate` command (no HTTP endpoint); the boot sequence also auto-seeds `triggerDelta` from idle noise.
-
-### Set trigger delta manually
+### Set the start countdown
 ```sh
 curl -X PUT $GATE/config/time \
   -H 'Content-Type: application/json' \
-  -d '{"triggerDelta": 0.25}'
+  -d '{"countdownSeconds": 8}'
 ```
 
 ## Rider Management

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Every gate serves this REST API for configuration, status monitoring, rider management, run results, calibration, and peer diagnostics. All endpoints return JSON. Core operations are mirrored as serial console commands for offline/debug use.
+Every gate serves this REST API for configuration, status monitoring, rider management, run results, and peer diagnostics. All endpoints return JSON. Core operations are mirrored as serial console commands for offline/debug use.
 
 ## Base URL
 
@@ -14,7 +14,7 @@ Each gate hosts its own Wi-Fi access point. The SSID always equals the device ID
 
 ## Authentication
 
-None (gates run on a closed network). CORS is enabled.
+The API accepts requests to the gate's direct IPv4 address. Browser requests must use the gate's own origin. Use a trusted local network since direct HTTP clients on that network can use the API.
 
 ## Content-Type
 
@@ -32,9 +32,10 @@ Responses are direct JSON (no wrapper). Errors include an `error` field:
 
 - **200**: Success
 - **400**: Bad request (validation error)
+- **403**: Request rejected by the gate's address or origin check, or configuration is controlled by the Start Gate
 - **404**: Not found
 - **405**: Method not allowed
-- **409**: Conflict (e.g. calibration already running, start-gate-only command, no active run)
+- **409**: Conflict (e.g. start-gate-only command, no active run)
 - **503**: Hardware unavailable (e.g. NFC reader not detected)
 
 ## Endpoints
@@ -47,7 +48,8 @@ Responses are direct JSON (no wrapper). Errors include an `error` field:
 | `GET` | `/api/config` | Full configuration, passwords redacted ([details](API_CONFIG.md)) |
 | `PUT` | `/api/config/wifi` | AP password, station credentials, Wi-Fi channel ([details](API_WIFI.md)) |
 | `PUT` | `/api/config/mac` | Gate number and peer MAC; reboots the device ([details](API_MAC.md)) |
-| `PUT` | `/api/config/time` | Sensor trigger calibration (`triggerDelta`) ([details](API_TIME.md)) |
+| `GET / PUT` | `/api/config/storage` | Read retention on any gate or set it on the Start Gate (0–3650, 0 disables age-based cleanup) |
+| `PUT` | `/api/config/time` | Countdown and legacy timing fields ([details](API_TIME.md)) |
 | `POST` | `/api/reboot` | Reboot the device |
 
 ### Riders
@@ -69,9 +71,9 @@ Responses are direct JSON (no wrapper). Errors include an `error` field:
 | `GET` | `/api/runs?limit=N` | Persisted run summaries (newest first, max 50) |
 | `GET` | `/api/events?limit=N` | Current-session event log (max 50) |
 
-### Calibration
+### Optical Sensor Diagnostics
 
-Sensor calibration has no HTTP endpoints. The device auto-calibrates its idle noise floor on boot; a guided calibration (idle sample, then tube press) runs via the serial `calibrate` command, and `PUT /api/config/time` sets `triggerDelta` directly.
+On the serial console, `sensor` reports whether the GPIO4 beam input is clear (HIGH) or blocked (LOW).
 
 ### Peer (ESP-Now) Tools
 
@@ -87,6 +89,22 @@ Most of these are start-gate only (409 otherwise).
 | `GET` | `/api/peer/clock` | Read clock-sync state without triggering a sync |
 | `POST` | `/api/peer/riders/sync` | Re-broadcast the rider roster to peers |
 
+On the Start Gate, `/api/peer/clock` reports `peerClockSynced: true` once the configured peer acknowledges applying an offset within 25 ms of the Start Gate clock. The acknowledgement must be less than 60 seconds old. `peerClockOffset` is the peer's acknowledged offset in milliseconds, or `0` when there is no current confirmation. `/api/peer/test` reports the same state as `clockSynced` and `clockOffsetMs`.
+
+### Firmware Updates
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/firmware/status` | Running build ID, update readiness, target build, and registered gate status |
+| `POST` | `/api/firmware/update` | Upload a signed `.mtb` as multipart field `package` and update the Start Gate |
+| `POST` | `/api/firmware/deploy` | Verify the saved SHA-256 and start Wi-Fi or ESP-NOW updates for registered gates |
+| `GET` | `/api/firmware/wifi/challenge?job=<id>&gate=<n>` | Issue a short-lived nonce to the paired gate assigned to download |
+| `GET` | `/api/firmware/wifi/package?job=<id>&gate=<n>` | Return the verified package after a valid single-use HMAC in `X-MTB-Proof` |
+| `POST` | `/api/firmware/retry` | Resume distribution from verified running firmware |
+| `POST` | `/api/firmware/pause` | Pause peer staging and activation |
+
+Firmware updates require the dual-slot layout and a signing public key provisioned over USB. Upload returns HTTP 202 for an image queued to boot or HTTP 200 if the exact image is already running and its signed metadata was saved. The status endpoint reports the installed build, the proposed build for each gate when available, and whether deployment can start. **Peer Commands → Get Firmware** reads this endpoint and shows the latest reports already received over ESP-NOW.
+
 ### Storage & Files
 
 | Method | Path | Purpose |
@@ -97,6 +115,11 @@ Most of these are start-gate only (409 otherwise).
 | `GET` | `/api/sessions/file?num=N&file=<name>` | Fetch a session file (`events.jsonl`, `runs.jsonl`, `manifest.json`, `sync.json`) |
 | `GET` | `/api/files?path=/` | Browse the device filesystem |
 | `GET` | `/api/files/view?path=<p>` | View a file (truncated at 24 KB) |
+| `GET` | `/api/files/download?path=<p>` | Download the complete file |
+| `DELETE` | `/api/files?path=<p>` | Delete an archived session file or its entire folder |
+| `PUT` | `/api/storage/clock` | Set the gate clock from `{"unixTime": <seconds>}` when the clock is unset |
+
+File listings include `deletable` and, when known, `modifiedAt` as a Unix timestamp in seconds. File deletion protects the live session and rider roster. Archive cleanup runs while idle and uses the newest file date in each archive. Storage write endpoints accept same-origin browser requests and direct API clients.
 
 ### NFC & I2C Diagnostics
 
@@ -115,7 +138,7 @@ Type these on the serial monitor (115200 baud):
 api status | api config | api riders | api runs | api storage | api ping
 api config/wifi <json> | api config/time <json> | api config/mac <json>
 api riders/add <json>  | api riders/delete <json>
-status | wifi | calibrate | adc | reboot | scan=<tagId> | role=start | role=finish
+status | wifi | sensor | reboot | scan=<tagId> | role=start | role=finish
 ```
 
 `scan=<tagId>` simulates an NFC scan (starts a run for a registered rider).

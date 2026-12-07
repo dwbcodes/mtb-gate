@@ -2,6 +2,8 @@
 
 Manage rider registration. Riders are stored on-device in NVS (32-entry limit) and identified by NFC tag ID. Each rider has a deterministic `riderId` derived from their tag ID. Register riders on the **start gate**: every add/delete is broadcast to the other gates over ESP-Now, so the roster stays in sync automatically.
 
+A peer keeps its saved roster until it receives a complete, ordered replacement from its Start Gate.
+
 ## GET /api/riders
 
 List all registered riders.

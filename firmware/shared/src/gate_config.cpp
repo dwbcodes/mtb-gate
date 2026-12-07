@@ -1,4 +1,5 @@
 #include "gate_config.h"
+#include "storage_retention.h"
 
 GateRole parseGateRole(const String& roleStr) {
   if (roleStr.equalsIgnoreCase("finish"))       return GateRole::Finish;
@@ -21,10 +22,8 @@ GateConfig GateConfigStore::load() {
   const float storedTriggerDelta = preferences.getFloat(kTriggerDeltaKey, 0.3F);
   const uint8_t storedWifiChannel = preferences.getUChar(kWifiChannelKey, 1);
   const String storedPeerMac = preferences.getString(kPeerMacKey, "");
+  const uint16_t storedRetention = preferences.getUShort(kRetentionDaysKey, 0);
   const uint8_t storedCountdown = preferences.getUChar(kCountdownKey, 10);
-  const bool storedDualTrigger = preferences.getBool(kDualTriggerKey, false);
-  const uint16_t storedWheelTimeout = preferences.getUShort(kWheelTimeoutKey, 3000);
-  const String storedOfficialTrig = preferences.getString(kOfficialTrigKey, "first");
   preferences.end();
 
   // Role is derived from gate number — gate 1 = Start, gate 12 = Finish, else Intermediate
@@ -49,10 +48,8 @@ GateConfig GateConfigStore::load() {
   cfg.role = derivedRole;
   cfg.peerMac = storedPeerMac;
   cfg.gateNumber = storedGateNumber;
+  cfg.retentionDays = storedRetention <= MAX_RETENTION_DAYS ? storedRetention : 0;
   cfg.countdownSeconds = storedCountdown >= 3 && storedCountdown <= 30 ? storedCountdown : 10;
-  cfg.dualTriggerEnabled = storedDualTrigger;
-  cfg.wheelTrackTimeoutMs = storedWheelTimeout;
-  cfg.officialTrigger = storedOfficialTrig;
   return cfg;
 }
 
@@ -71,11 +68,16 @@ GateConfig GateConfigStore::save(const GateConfig& config) {
   preferences.putString(kPeerMacKey, config.peerMac);
   preferences.putUChar(kGateNumberKey, config.gateNumber);
   preferences.putUChar(kCountdownKey, config.countdownSeconds);
-  preferences.putBool(kDualTriggerKey, config.dualTriggerEnabled);
-  preferences.putUShort(kWheelTimeoutKey, config.wheelTrackTimeoutMs);
-  preferences.putString(kOfficialTrigKey, config.officialTrigger);
   preferences.end();
   return config;
+}
+
+bool GateConfigStore::saveRetentionDays(uint16_t days) {
+  Preferences preferences;
+  if (!preferences.begin(kNamespace, false)) return false;
+  const bool saved = preferences.putUShort(kRetentionDaysKey, days) == sizeof(days);
+  preferences.end();
+  return saved;
 }
 
 String GateConfigStore::buildDeviceId(uint8_t gateNumber) {

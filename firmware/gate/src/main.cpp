@@ -6,21 +6,24 @@
 //   - Start gate: NFC rider scan, countdown, run queue/state machine
 //     (handleStartGateLoop), all authoritative timestamps via millis(),
 //     rider-roster broadcasts, peer discovery pings, clock sync.
-//   - Finish/intermediate gates: pressure-sensor detection only
-//     (handleFinishGateLoop); a trigger is reported to the start gate over
-//     ESP-Now and the start gate stamps the time on receipt.
+//   - Finish gate: captures the beam-break time and reports it over ESP-NOW
+//     on the synchronized start clock, retrying until acknowledged.
 // Every gate serves the embedded device UI (device_ui.h) and REST API on
 // its own AP (SSID = deviceId, IP = 192.168.4.<gateNumber>) and optional
 // station network. HTTP docs for each route live in docs/ and are embedded
 // alongside the UI. ESP-Now runs independently of Wi-Fi networking but
 // shares its channel; a channel change is pushed to peers via Ping.
 //
-// Hardware (ESP32-C3 DevKit M1): pressure sensor ADC on GPIO4, buzzer via
-// LEDC PWM on GPIO5, PN532 NFC on I2C SDA=GPIO8/SCL=GPIO10. I2C traffic
-// corrupts C3 ADC reads, so NFC polling is suspended during calibration
-// and active runs (see the nfcSafe gate in loop()).
+// Hardware (ESP32-C3 DevKit M1): optical beam input on GPIO4, buzzer via
+// LEDC PWM on GPIO5, PN532 NFC on I2C SDA=GPIO8/SCL=GPIO10.
 #include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
 #include <HardwareSerial.h>
+#include <Preferences.h>
+#include <sys/time.h>
+#include <limits>
+#include <esp_system.h>
 #include <Wire.h>
 #include <WebServer.h>
 #include <WiFi.h>
@@ -29,20 +32,25 @@
 #include <ArduinoJson.h>
 #include "gate_config.h"
 #include "run_queue.h"
-#include "sensor_gate.h"
 #include "rider_store.h"
 #include "nfc_reader.h"
 #include "device_ui.h"
 #include "event_store.h"
+#include "finish_timing.h"
+#include "firmware_updates.h"
+#include "gate_http.h"
+#include "storage_retention.h"
 #include "gate_log.h"
 
+// Arduino would otherwise confirm an OTA image before setup has checked storage and Wi-Fi.
+extern "C" bool verifyRollbackLater() { return true; }
+
 namespace {
+FirmwareUpdates firmwareUpdates;
 GateConfigStore configStore;
 GateConfig config;  // overwritten by configStore.load() in setup()
 
 RunQueue queue;
-SensorGate startSensor(2.0F);
-SensorGate finishSensor(2.0F);
 WebServer server(80);
 RiderStore riderStore;
 NfcReader nfcReader;
@@ -50,30 +58,13 @@ EventStore eventStore;
 bool nfcInitDone = false;
 unsigned long nfcInitAfterMs = 0;
 
-unsigned long lastLogAt = 0;
 IPAddress apIp;
-IPAddress staIp;
 bool pendingNetworkRestart = false;
 bool pendingReboot = false;
-bool pendingCalibration = false;
-
-// Non-blocking calibration state machine
-enum class CalState : uint8_t { Idle, PeerSent, LocalIdle, LocalPress, Done };
-struct CalibrationContext {
-  CalState state = CalState::Idle;
-  unsigned long phaseStartMs = 0;
-  float idleMin, idleMax, idleSum;
-  int idleCount;
-  float peakV;
-  float troughV;
-  String phase;
-  String message;
-  String gate;
-  bool success;
-  bool peerPressBeeped;
-  bool skipLocal;  // peer-only mode: skip local calibration after peer
-};
-CalibrationContext cal;
+bool stationClockRequested = false;
+bool storageCheckPending = true;
+unsigned long nextStorageCheckMs = 0;
+constexpr unsigned long STORAGE_CHECK_INTERVAL_MS = 15 * 60 * 1000UL;
 String lastScannedNfcTag = "";
 String observedNfcTag = "";
 bool nfcTagPresent = false;
@@ -81,22 +72,82 @@ bool nfcTagPresent = false;
 // ESP-Now messaging
 enum class EspNowMsgType : uint8_t {
   Ping = 1,          // Start→broadcast: discovery + keepalive
-  FinishTrigger = 2, // Finish→start: sensor triggered
+  // Message ID 2 was used by the unacknowledged finish trigger.
   SyncRequest = 3,   // Start→finish: T1 = start millis()
   SyncResponse = 4,  // Finish→start: echo T1 + T2 = finish millis()
   SyncConfirm = 5,   // Start→finish: corrected offset
   RiderSync = 6,     // Start→broadcast: rider entry (chunked)
-  Calibrate = 7,     // Start→peer: trigger remote calibration
+  // Message ID 7 was used by pressure sensor calibration.
   RiderSyncAck = 8,  // Peer→start: confirms applied rider count + checksum
   ClockSyncAck = 9,  // Peer→start: confirms applied clock offset
-  FinishWheel2 = 10, // Finish→start: second (rear) wheel detected at finish sensor
+  // Message ID 10 was used by the second-wheel trigger.
+  FinishReport = 11, // Finish → start: captured crossing on the start clock
+  FinishAck = 12,    // Start → finish: crossing handled
+  StoragePolicy = 13, // Start → broadcast: archive retention and wall clock
 };
+
+struct __attribute__((packed)) StoragePolicyMsg {
+  EspNowMsgType type;
+  uint16_t retentionDays;
+  uint32_t unixTime;
+};
+
+struct StoragePolicyPacket {
+  StoragePolicyMsg policy;
+  uint8_t mac[6];
+};
+
+StaticQueue_t storagePolicyQueueState;
+uint8_t storagePolicyQueueData[sizeof(StoragePolicyPacket)];
+QueueHandle_t storagePolicyQueue;
+uint8_t storagePolicySource[6]{};
 
 struct __attribute__((packed)) EspNowPayload {
   EspNowMsgType type;
   uint32_t timestampMs;   // primary timestamp
   uint32_t timestampMs2;  // secondary (used for sync)
 };
+
+struct __attribute__((packed)) ClockSyncConfirmMsg {
+  EspNowPayload payload;
+  uint32_t startClockId;
+  int32_t peerOffsetMs;
+};
+
+struct __attribute__((packed)) FinishReport {
+  EspNowMsgType type;
+  uint32_t startClockId;
+  uint32_t crossedAtMs;
+};
+
+struct FinishPacket {
+  FinishReport report;
+  uint8_t mac[6];
+  uint32_t receivedAtMs;
+};
+
+struct PendingFinish {
+  uint32_t captureBootId;
+  uint32_t localMs;
+  uint32_t startClockId;
+  uint32_t crossedAtMs;
+};
+
+constexpr size_t FINISH_OUTBOX_CAPACITY = 8;
+constexpr size_t FINISH_INBOX_CAPACITY = 8;
+constexpr unsigned long FINISH_RETRY_MS = 250;
+constexpr char FINISH_OUTBOX_KEY[] = "finishOutbox";
+struct FinishOutbox {
+  uint32_t count;
+  PendingFinish entries[FINISH_OUTBOX_CAPACITY];
+};
+
+uint32_t bootId;
+FinishOutbox finishOutbox{};
+StaticQueue_t finishInboxState;
+uint8_t finishInboxStorage[FINISH_INBOX_CAPACITY * sizeof(FinishPacket)];
+QueueHandle_t finishInbox;
+unsigned long nextFinishAttemptMs;
 
 // Rider sync message — one rider per ESP-Now frame (max 250 bytes)
 struct __attribute__((packed)) RiderSyncMsg {
@@ -106,6 +157,18 @@ struct __attribute__((packed)) RiderSyncMsg {
   char tagId[24];        // null-terminated
   char displayName[32];  // null-terminated
 };
+
+struct RiderSyncPacket {
+  RiderSyncMsg message;
+  uint32_t receivedAt;
+  uint8_t mac[6];
+};
+
+constexpr size_t RIDER_INBOX_CAPACITY = RiderStore::kCapacity + 1;
+constexpr uint32_t RIDER_FRAME_TIMEOUT_MS = 1000;
+StaticQueue_t riderInboxState;
+uint8_t riderInboxData[RIDER_INBOX_CAPACITY * sizeof(RiderSyncPacket)];
+QueueHandle_t riderInbox;
 
 struct __attribute__((packed)) RiderSyncAckMsg {
   EspNowMsgType type;          // RiderSyncAck
@@ -125,7 +188,6 @@ bool espNowReady = false;
 unsigned long lastPingAt = 0;
 constexpr unsigned long PING_INTERVAL_MS = 10000;
 constexpr unsigned long CLOCK_SYNC_ACK_TIMEOUT_MS = 1500;
-constexpr unsigned long CLOCK_SYNC_ACCEPTABLE_DIFF_MS = 25;
 
 constexpr unsigned long RIDER_SYNC_ACK_TIMEOUT_MS = 1500;
 unsigned long pendingRiderSyncStartedAtMs = 0;
@@ -139,20 +201,55 @@ unsigned long lastRiderSyncAckAtMs = 0;
 
 // Clock sync state
 long clockOffsetMs = 0;        // finish gate: add to local millis() to get start-gate time
+uint32_t finishStartClockId;
+portMUX_TYPE finishClockLock = portMUX_INITIALIZER_UNLOCKED;
 bool clockSynced = false;
 unsigned long syncT1 = 0;      // start gate: T1 of pending sync request
 unsigned long lastRttMs = 0;   // start gate: last measured RTT
 unsigned long lastSyncAtMs = 0; // start gate: when last sync completed
-unsigned long pendingClockSyncStartedAtMs = 0;
-bool pendingClockSyncConfirmed = false;
-String lastClockSyncAckMac = "";
-long lastClockSyncAppliedOffsetMs = 0;
-long lastClockSyncDifferenceMs = 0;
-unsigned long lastClockSyncAckRttMs = 0;
-unsigned long lastClockSyncAckAtMs = 0;
+struct PeerClockAcknowledgement {
+  uint32_t receivedAtMs;
+  int32_t appliedOffsetMs;
+  int32_t differenceMs;
+  uint32_t rttMs;
+};
+PeerClockAcknowledgement lastPeerClockAck{};
+portMUX_TYPE peerClockLock = portMUX_INITIALIZER_UNLOCKED;
 
-// Sensor pin and reading
-constexpr int SENSOR_LINE1_PIN = 4;
+PeerClockAcknowledgement peerClockAcknowledgement() {
+  portENTER_CRITICAL(&peerClockLock);
+  const auto acknowledgement = lastPeerClockAck;
+  portEXIT_CRITICAL(&peerClockLock);
+  return acknowledgement;
+}
+
+// The 3.3 V interface pulls GPIO4 low when the QS18 beam is blocked.
+constexpr int BEAM_PIN = 4;
+constexpr uint32_t BEAM_REARM_US = 3000;
+constexpr size_t BEAM_EVENT_CAPACITY = 8;
+StaticQueue_t beamQueueState;
+uint8_t beamQueueStorage[BEAM_EVENT_CAPACITY * sizeof(unsigned long)];
+QueueHandle_t beamEvents;
+uint32_t beamClearedAtUs;
+
+bool beamBlocked() {
+  return digitalRead(BEAM_PIN) == LOW;
+}
+
+void IRAM_ATTR captureBeamEdge() {
+  const uint32_t nowUs = micros();
+  if (digitalRead(BEAM_PIN) == HIGH) {
+    beamClearedAtUs = nowUs;
+    return;
+  }
+
+  // Require a clear beam between crossings. A held beam generates one event.
+  if (nowUs - beamClearedAtUs >= BEAM_REARM_US) {
+    const unsigned long crossedAt = millis();
+    xQueueSendFromISR(beamEvents, &crossedAt, nullptr);
+  }
+}
+
 constexpr int BUZZER_PIN = 5;
 // LEDC hardware buzzer — attached once in setup(), toggled via duty
 constexpr uint8_t BUZZER_LEDC_CHAN = 0;
@@ -163,13 +260,16 @@ void buzzerOff() {
   buzzerStopAtMs = 0;
 }
 
-void buzzerTone(unsigned int freq, unsigned long durationMs = 0) {
-  if (freq == 0) { buzzerOff(); return; }
+unsigned long buzzerTone(unsigned int freq, unsigned long durationMs = 0) {
+  if (freq == 0) {
+    buzzerOff();
+    return millis();
+  }
   ledcSetup(BUZZER_LEDC_CHAN, freq, 8);
   ledcWrite(BUZZER_LEDC_CHAN, 128);
-  if (durationMs > 0) {
-    buzzerStopAtMs = millis() + durationMs;
-  }
+  const unsigned long startedAt = millis();
+  if (durationMs > 0) buzzerStopAtMs = startedAt + durationMs;
+  return startedAt;
 }
 
 // Ascending arpeggio inspired by classic arcade coin-insert jingle
@@ -188,58 +288,19 @@ void playStartTune() {
     delay(10);
   }
 }
-constexpr float ADC_MAX = 4095.0F;
-constexpr float ADC_VREF = 3.3F;
 
 // Countdown state
 constexpr unsigned long PENALTY_MS = 5000;
+constexpr unsigned long MAX_SYNC_RTT_MS = 2 * FINISH_CLOCK_TOLERANCE_MS;
 String activeRunId = "";
 int lastAnnouncedSecond = -1;
 bool falseStartDetected = false;
 unsigned long falseStartTriggeredAtMs = 0;
 
-// Dual-trigger / wheel-track state (shared between start gate and finish gate logic)
-bool finishWheel2Pending = false;         // finish gate: waiting to detect second wheel
-unsigned long finishWheel2DeadlineMs = 0; // deadline: finish-gate (send) and start-gate (await recv)
-unsigned long finishFirstTriggerMs = 0;   // finish gate: timestamp of first trigger (crossing time log)
-
 // ESP-NOW send-callback signaling (volatile: written in WiFi task, read in main task)
 volatile bool espNowSendDone     = false;
 volatile bool espNowSendOk       = false;
 volatile bool espNowSendRetrying = false;  // true when caller is waiting to retry
-
-float readSensorVoltage(int pin) {
-  int raw = analogRead(pin);
-  return (raw / ADC_MAX) * ADC_VREF;
-}
-
-// Baseline-relative trigger: detect spike above rolling average
-constexpr int BASELINE_SAMPLES = 20;
-float triggerDelta = 0.15F;  // voltage rise above baseline to trigger (updated from config/calibration)
-constexpr int DEBOUNCE_COUNT = 3;
-float baselineBuffer[BASELINE_SAMPLES];
-int baselineIndex = 0;
-bool baselineFilled = false;
-int sensorAboveCount = 0;
-
-void updateBaseline(float voltage) {
-  baselineBuffer[baselineIndex] = voltage;
-  baselineIndex = (baselineIndex + 1) % BASELINE_SAMPLES;
-  if (baselineIndex == 0) baselineFilled = true;
-}
-
-float getBaseline() {
-  int count = baselineFilled ? BASELINE_SAMPLES : baselineIndex;
-  if (count == 0) return 1.65F;  // default rest voltage
-  float sum = 0;
-  for (int i = 0; i < count; i++) sum += baselineBuffer[i];
-  return sum / count;
-}
-
-bool baselineFrozen = false;
-
-void freezeBaseline() { baselineFrozen = true; }
-void unfreezeBaseline() { baselineFrozen = false; }
 
 // Format a 6-byte MAC address as "XX:XX:XX:XX:XX:XX"
 String macToString(const uint8_t* mac) {
@@ -250,250 +311,15 @@ String macToString(const uint8_t* mac) {
 }
 
 // Clear active run state — used at every run termination point
-void resetActiveRunState() {
+void resetActiveRunState(bool stopBuzzer = true) {
   activeRunId = "";
   falseStartDetected = false;
   falseStartTriggeredAtMs = 0;
-  buzzerOff();
-  unfreezeBaseline();
+  if (stopBuzzer) buzzerOff();
 }
 
-bool sensorTriggered(int pin) {
-  int raw = analogRead(pin);
-  float voltage = (raw / ADC_MAX) * ADC_VREF;
-  // Reject floor readings (0V = disconnected/corrupted)
-  if (voltage < 0.02F) {
-    sensorAboveCount = 0;
-    return false;
-  }
-  float baseline = getBaseline();
-  // ADC saturation detection: if baseline is high (>2.5V, i.e. sensor idles
-  // near rail) and we hit ADC max, treat saturation AS the trigger signal.
-  // The MPXV7002DP outputs ~2.5V idle at 5V supply, which maps to ~3.1V
-  // on ESP32-C3 ADC. Pressure pushes it to rail (4095).
-  bool adcSaturated = (raw >= 4090) && (baseline > 2.5F);
-  // Bidirectional: MPXV7002DP pressure tube can produce signal in either
-  // direction depending on port wiring. Detect any significant deviation.
-  float deviation = voltage - baseline;
-  if (adcSaturated || deviation > triggerDelta || deviation < -triggerDelta) {
-    sensorAboveCount++;
-  } else {
-    sensorAboveCount = 0;
-    if (!baselineFrozen) {
-      updateBaseline(voltage);
-    }
-  }
-  return sensorAboveCount >= DEBOUNCE_COUNT;
-}
-
-// Forward declaration for calibration
-void sendEspNowMsg(EspNowMsgType type, const uint8_t* destMac, unsigned long ts1 = 0, unsigned long ts2 = 0, int retries = 0);
 void startWifi();
 void initEspNow();
-
-// target: "all" = peer then local (default), "local" = this gate only, "peer" = peer only
-void startCalibration(bool fromStartGate, const String& target = "all") {
-  if (activeRunId.length() > 0) {
-    GateLog::info("CAL", "Cannot calibrate during active run");
-    cal.state = CalState::Done;
-    cal.phase = "done";
-    cal.message = "Cannot calibrate during active run";
-    cal.success = false;
-    cal.phaseStartMs = millis();
-    return;
-  }
-
-  buzzerTone(800, 300); // Short beep: calibration starting
-
-  bool doPeer = fromStartGate && config.gateNumber == 1 && espNowReady && target != "local";
-  bool doLocal = target != "peer";
-  cal.skipLocal = !doLocal;
-
-  if (doPeer) {
-    cal.state = CalState::PeerSent;
-    cal.phase = "peer_sent";
-    cal.message = "Calibrating peer gate... Do NOT touch the finish tube.";
-    cal.gate = "finish";
-    cal.peerPressBeeped = false;
-    GateLog::info("CAL", "Sending calibrate command to peer gate...");
-    sendEspNowMsg(EspNowMsgType::Calibrate, peerMacBytes, 0, 0);
-    cal.phaseStartMs = millis();
-  } else if (doLocal) {
-    cal.state = CalState::LocalIdle;
-    cal.phase = "local_idle";
-    cal.gate = (config.gateNumber == 1) ? "start" : "gate-" + String(config.gateNumber);
-    cal.message = String(cal.gate) + ": Do NOT touch the tube (sampling noise)...";
-    cal.idleMin = 9.0F;
-    cal.idleMax = 0.0F;
-    cal.idleSum = 0.0F;
-    cal.idleCount = 0;
-    cal.phaseStartMs = millis();
-    GateLog::info("CAL", "Phase 1: Sampling idle noise for 3 seconds...");
-  } else {
-    // peer-only but no peer available
-    cal.state = CalState::Done;
-    cal.phase = "done";
-    cal.message = "No peer gate available";
-    cal.success = false;
-    cal.phaseStartMs = millis();
-  }
-}
-
-void updateCalibration() {
-  if (cal.state == CalState::Idle) return;
-
-  unsigned long elapsed = millis() - cal.phaseStartMs;
-
-  if (cal.state == CalState::PeerSent) {
-    if (elapsed >= 10000) {
-      if (cal.skipLocal) {
-        GateLog::info("CAL", "Peer calibration window complete (peer-only mode).");
-        cal.state = CalState::Done;
-        cal.phase = "done";
-        cal.message = "Peer gate calibration complete";
-        cal.success = true;
-        buzzerTone(800, 200); delay(250);
-        buzzerTone(1200, 300);
-        cal.phaseStartMs = millis();
-      } else {
-        GateLog::info("CAL", "Peer calibration window complete. Starting local calibration...");
-        cal.state = CalState::LocalIdle;
-        cal.phase = "local_idle";
-        cal.gate = "start";
-        cal.message = "Start gate: Do NOT touch the tube (sampling noise)...";
-        cal.idleMin = 9.0F;
-        cal.idleMax = 0.0F;
-        cal.idleSum = 0.0F;
-        cal.idleCount = 0;
-        cal.phaseStartMs = millis();
-      }
-    } else if (elapsed >= 3000 && elapsed < 8000) {
-      cal.message = "Peer gate: PRESS the finish tube now!";
-      if (!cal.peerPressBeeped) {
-        cal.peerPressBeeped = true;
-        buzzerTone(1000, 150); delay(200);
-        buzzerTone(1000, 150);
-      }
-    }
-    return;
-  }
-
-  if (cal.state == CalState::LocalIdle) {
-    float v = readSensorVoltage(SENSOR_LINE1_PIN);
-    if (v < cal.idleMin) cal.idleMin = v;
-    if (v > cal.idleMax) cal.idleMax = v;
-    cal.idleSum += v;
-    cal.idleCount++;
-    // Log every 10th sample to show ADC behavior during idle sampling
-    if (cal.idleCount % 10 == 0) {
-      GateLog::info("CAL", "idle sample #" + String(cal.idleCount) + " v=" + String(v, 2) +
-        "V min=" + String(cal.idleMin, 2) + " max=" + String(cal.idleMax, 2));
-    }
-
-    if (elapsed >= 3000) {
-      float idleAvg = cal.idleSum / cal.idleCount;
-      float noiseRange = cal.idleMax - cal.idleMin;
-      GateLog::info("CAL", "Idle: avg=" + String(idleAvg, 2) + "V noise=" + String(noiseRange, 2) + "V");
-
-      // Sanity check: if idle SATURATES at ADC max, sensor is disconnected or ADC is corrupted
-      // (Note: MPXV7002DP at 5V supply idles at ~2.5V real / ~3.1V mapped, which is fine)
-      if (idleAvg > 3.28F) {
-        GateLog::info("CAL", "FAILED - sensor saturated at ADC rail (" + String(idleAvg, 2) + "V), check wiring");
-        cal.state = CalState::Done;
-        cal.phase = "done";
-        cal.message = "FAILED - sensor reads " + String(idleAvg, 2) + "V (rail), check wiring";
-        cal.success = false;
-        cal.phaseStartMs = millis();
-        buzzerTone(400, 500);
-        return;
-      }
-
-      cal.state = CalState::LocalPress;
-      cal.phase = "local_press";
-      cal.message = String(cal.gate) + ": PRESS the tube now!";
-      cal.peakV = 0.0F;
-      cal.troughV = 9.0F;
-      cal.phaseStartMs = millis();
-      // Three quick beeps: "PRESS the tube now!"
-      buzzerTone(1200, 150); delay(200);
-      buzzerTone(1200, 150); delay(200);
-      buzzerTone(1200, 150);
-      GateLog::info("CAL", "Phase 2: PRESS the tube now (5 seconds)...");
-    }
-    return;
-  }
-
-  if (cal.state == CalState::LocalPress) {
-    float v = readSensorVoltage(SENSOR_LINE1_PIN);
-    if (v > cal.peakV) cal.peakV = v;
-    if (v < cal.troughV) cal.troughV = v;
-    // Log every 10th sample to show peak/trough tracking during press phase
-    static int pressCount = 0;
-    pressCount++;
-    if (pressCount % 10 == 0) {
-      GateLog::info("CAL", "press #" + String(pressCount) + " v=" + String(v, 2) +
-        "V peak=" + String(cal.peakV, 2) + " trough=" + String(cal.troughV, 2));
-    }
-
-    if (elapsed >= 5000) {
-      pressCount = 0;
-      float idleAvg = cal.idleSum / cal.idleCount;
-      float noiseRange = cal.idleMax - cal.idleMin;
-      // Bidirectional: tube press may increase OR decrease voltage depending on port wiring
-      float peakDelta = cal.peakV - idleAvg;     // upward deviation
-      float troughDelta = idleAvg - cal.troughV;  // downward deviation
-      float maxDelta = max(peakDelta, troughDelta);
-      GateLog::info("CAL", "Peak: " + String(cal.peakV, 2) + "V (+" + String(peakDelta, 2) +
-        "V) Trough: " + String(cal.troughV, 2) + "V (-" + String(troughDelta, 2) + "V)");
-
-      if (maxDelta < noiseRange * 1.2F) {
-        GateLog::info("CAL", "FAILED - signal not significantly above noise");
-        cal.message = "FAILED - press harder or check tube connection";
-        cal.success = false;
-        buzzerTone(400, 500); // Low tone: failure
-      } else {
-        // Set threshold midway between noise ceiling and strongest signal direction
-        float newDelta = (noiseRange + maxDelta) / 2.0F;
-        if (newDelta < 0.05F) newDelta = 0.05F;
-        if (newDelta > 1.5F) newDelta = 1.5F;  // Cap at 1.5V — higher is likely bad data
-        triggerDelta = newDelta;
-        config.triggerDelta = newDelta;
-        config = configStore.save(config);
-        GateLog::info("CAL", "SUCCESS - delta set to " + String(newDelta, 2) + "V");
-        cal.message = "SUCCESS - trigger delta set to " + String(newDelta, 2) + "V";
-        cal.success = true;
-        // Rising two-tone: success
-        buzzerTone(800, 200); delay(250);
-        buzzerTone(1200, 300);
-      }
-      cal.state = CalState::Done;
-      cal.phase = "done";
-      cal.phaseStartMs = millis();
-
-      // Re-seed baseline from calibration idle average (not live reads which
-      // may still be settling after the press phase)
-      if (cal.success) {
-        float idleAvg = cal.idleSum / cal.idleCount;
-        for (int i = 0; i < BASELINE_SAMPLES; i++) {
-          baselineBuffer[i] = idleAvg;
-        }
-        baselineFilled = true;
-        sensorAboveCount = 0;
-        unfreezeBaseline();  // let baseline self-correct during idle
-        GateLog::info("CAL", "Baseline seeded from idle avg: " + String(idleAvg, 2) + "V delta=" + String(triggerDelta, 2) + "V");
-      }
-    }
-    return;
-  }
-
-  if (cal.state == CalState::Done) {
-    if (elapsed >= 5000) {
-      cal.state = CalState::Idle;
-      cal.phase = "idle";
-      cal.message = "";
-    }
-  }
-}
 
 // --- ESP-Now helpers ---
 
@@ -515,7 +341,7 @@ void registerEspNowPeer(const uint8_t* mac) {
 
 // retries: number of additional attempts after first failure (0 = fire-and-forget).
 // ONLY pass retries>0 when called from loop() — NOT from ESP-NOW callbacks (would deadlock).
-void sendEspNowMsg(EspNowMsgType type, const uint8_t* destMac, unsigned long ts1, unsigned long ts2, int retries) {
+void sendEspNowMsg(EspNowMsgType type, const uint8_t* destMac, unsigned long ts1 = 0, unsigned long ts2 = 0, int retries = 0) {
   EspNowPayload payload;
   payload.type = type;
   payload.timestampMs = ts1 ? ts1 : millis();
@@ -554,9 +380,18 @@ void sendEspNowMsg(EspNowMsgType type, const uint8_t* destMac, unsigned long ts1
 
 static const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
+void sendStoragePolicy() {
+  const time_t now = time(nullptr);
+  const StoragePolicyMsg policy{EspNowMsgType::StoragePolicy, config.retentionDays,
+                                now >= static_cast<time_t>(MIN_STORAGE_UNIX_TIME)
+                                  ? static_cast<uint32_t>(now) : 0};
+  esp_now_send(BROADCAST_MAC, reinterpret_cast<const uint8_t*>(&policy), sizeof(policy));
+}
+
 void sendPing() {
   // Include Wi-Fi channel in timestampMs2 so non-start gates can auto-adopt
   sendEspNowMsg(EspNowMsgType::Ping, BROADCAST_MAC, millis(), (unsigned long)config.wifiChannel);
+  sendStoragePolicy();
 }
 
 void checksumAppend(uint32_t& hash, const char* value, size_t maxLen) {
@@ -599,6 +434,51 @@ void sendRiderSyncAck(const uint8_t* destMac) {
   esp_now_send(destMac, (uint8_t*)&ack, sizeof(ack));
 }
 
+void processRiderSyncInbox() {
+  static RiderEntry roster[RiderStore::kCapacity];
+  static uint8_t source[6];
+  static uint8_t total;
+  static uint8_t nextIndex;
+  static uint32_t lastFrameAt;
+  RiderSyncPacket packet;
+  for (size_t i = 0; i < RIDER_INBOX_CAPACITY && xQueueReceive(riderInbox, &packet, 0) == pdTRUE; ++i) {
+    if (!espNowReady || memcmp(packet.mac, peerMacBytes, sizeof(packet.mac)) != 0) continue;
+    const auto& message = packet.message;
+    if (message.index == 0) {
+      nextIndex = 0;
+      total = message.totalCount;
+      memcpy(source, packet.mac, sizeof(source));
+    } else if (message.index != nextIndex || message.totalCount != total ||
+               memcmp(source, packet.mac, sizeof(source)) != 0 ||
+               packet.receivedAt - lastFrameAt > RIDER_FRAME_TIMEOUT_MS) {
+      nextIndex = 0;
+      continue;
+    }
+    lastFrameAt = packet.receivedAt;
+    if (total != 0) {
+      const String tagId(message.tagId);
+      bool duplicate = false;
+      for (uint8_t i = 0; i < nextIndex; ++i) {
+        if (roster[i].tagId == tagId) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (duplicate) {
+        nextIndex = 0;
+        continue;
+      }
+      roster[nextIndex++] = {"rider-" + tagId, String(message.displayName), tagId};
+      if (nextIndex < total) continue;
+    }
+    nextIndex = 0;
+    bool changed;
+    if (!riderStore.replaceAll(roster, total, changed)) continue;
+    if (changed) eventStore.exportRiders(riderStore);
+    sendRiderSyncAck(packet.mac);
+  }
+}
+
 void broadcastRiders() {
   if (config.role != GateRole::Start) return;
   uint8_t total = (uint8_t)riderStore.count();
@@ -632,85 +512,146 @@ void broadcastRiders() {
 }
 
 void sendSyncRequest() {
-  if (!espNowReady) return;
   syncT1 = millis();
-  sendEspNowMsg(EspNowMsgType::SyncRequest, peerMacBytes, syncT1, 0, 2);
-  GateLog::info("SYNC", "Request sent (T1=" + String(syncT1) + ")");
+  const EspNowPayload request{EspNowMsgType::SyncRequest, static_cast<uint32_t>(syncT1), 0};
+  esp_now_send(espNowReady ? peerMacBytes : BROADCAST_MAC,
+               reinterpret_cast<const uint8_t*>(&request), sizeof(request));
 }
 
 void sendClockSyncAck(const uint8_t* destMac, unsigned long rttMs) {
   ClockSyncAckMsg ack = {};
   ack.type = EspNowMsgType::ClockSyncAck;
   ack.appliedOffsetMs = clockOffsetMs;
-  ack.peerCorrectedMs = (unsigned long)((long)millis() + clockOffsetMs);
+  ack.peerCorrectedMs = static_cast<uint32_t>(millis()) + static_cast<int32_t>(clockOffsetMs);
   ack.rttMs = rttMs;
   esp_now_send(destMac, (uint8_t*)&ack, sizeof(ack));
 }
 
-void sendEspNowFinishTrigger() {
-  if (!espNowReady) {
-    GateLog::info("FINISH", "ESP-Now NOT ready - trigger lost! peerMac=" + config.peerMac);
+bool saveFinishOutbox() {
+  Preferences preferences;
+  if (!preferences.begin("mtb-gate", false)) return false;
+  const bool saved = preferences.putBytes(FINISH_OUTBOX_KEY, &finishOutbox,
+                                          sizeof(finishOutbox)) == sizeof(finishOutbox);
+  preferences.end();
+  if (!saved) GateLog::info("FINISH", "Could not save pending finishes");
+  return saved;
+}
+
+void loadFinishOutbox() {
+  Preferences preferences;
+  if (!preferences.begin("mtb-gate", true)) return;
+  if (preferences.getBytesLength(FINISH_OUTBOX_KEY) == sizeof(finishOutbox) &&
+      preferences.getBytes(FINISH_OUTBOX_KEY, &finishOutbox, sizeof(finishOutbox)) == sizeof(finishOutbox) &&
+      finishOutbox.count <= FINISH_OUTBOX_CAPACITY) {
+    GateLog::info("FINISH", "Recovered pending finishes: " + String(finishOutbox.count));
+  } else {
+    finishOutbox = {};
+  }
+  preferences.end();
+}
+
+void readFinishClock(uint32_t& startClockId, int32_t& offsetMs) {
+  portENTER_CRITICAL(&finishClockLock);
+  startClockId = finishStartClockId;
+  offsetMs = clockOffsetMs;
+  portEXIT_CRITICAL(&finishClockLock);
+}
+
+void queueFinishReport(uint32_t localMs) {
+  if (finishOutbox.count == FINISH_OUTBOX_CAPACITY) {
+    GateLog::info("FINISH", "Pending finish queue full; crossing kept in local events");
     return;
   }
-  GateLog::info("FINISH", "Sending finish trigger via ESP-Now to " + config.peerMac);
-  sendEspNowMsg(EspNowMsgType::FinishTrigger, peerMacBytes, millis());
+  uint32_t startClockId;
+  int32_t offsetMs;
+  readFinishClock(startClockId, offsetMs);
+  finishOutbox.entries[finishOutbox.count++] = {bootId, localMs, startClockId, localMs + offsetMs};
+  saveFinishOutbox();
+  if (finishOutbox.count == 1) nextFinishAttemptMs = millis();
 }
 
-// sendRemoteCalibrate() removed — calibration is now non-blocking via CalibrationContext state machine
-
-// Called on start gate when finish gate reports first-wheel trigger.
-// finishCorrectedMs = start gate's millis() at time of ESP-Now receipt.
-void onFinishReceived(unsigned long finishCorrectedMs) {
-  for (size_t i = 0; i < queue.size(); i++) {
-    RunRecord* run = queue.at(i);
-    if (run && run->status == RunStatus::OnCourse && run->finishTriggeredAtMs == 0) {
-      run->finishTriggeredAtMs = finishCorrectedMs;
-      unsigned long goToFinishMs = finishCorrectedMs - run->goAtMs;
-      unsigned long triggerToFinishMs = finishCorrectedMs - run->startTriggeredAtMs;
-      unsigned long totalMs = goToFinishMs + (falseStartDetected ? PENALTY_MS : 0);
-      buzzerTone(1500, 500);
-      GateLog::info("FINISH", "---- Results ----");
-      GateLog::info("FINISH", "  GO to Finish:      " + String(goToFinishMs / 1000.0F, 3) + "s");
-      GateLog::info("FINISH", "  Trigger to Finish: " + String(triggerToFinishMs / 1000.0F, 3) + "s");
-      GateLog::info("FINISH", "  Total:             " + String(totalMs / 1000.0F, 3) + "s" + (falseStartDetected ? " (includes 5.00s penalty)" : ""));
-      GateLog::info("FINISH", "-----------------");
-      eventStore.logEvent("finish_triggered", run->runId, run->riderId, finishCorrectedMs);
-      if (config.dualTriggerEnabled) {
-        // Defer run summary until rear wheel arrives or timeout
-        run->status = RunStatus::FinishedAwaitingWheel2;
-        finishWheel2DeadlineMs = finishCorrectedMs + config.wheelTrackTimeoutMs;
-        GateLog::info("WHEEL", "Awaiting finish rear wheel (timeout " +
-          String(config.wheelTrackTimeoutMs) + "ms)");
-      } else {
-        run->status = RunStatus::Finished;
-        eventStore.logRunSummary(*run, falseStartDetected, config.officialTrigger);
-        eventStore.logEvent("run_completed", run->runId, run->riderId, finishCorrectedMs);
-        falseStartDetected = false;
-        falseStartTriggeredAtMs = 0;
-      }
-      return;
-    }
-  }
-  GateLog::info("FINISH", "Received finish trigger but no active run");
+void removePendingFinish() {
+  const FinishOutbox previous = finishOutbox;
+  --finishOutbox.count;
+  memmove(finishOutbox.entries, finishOutbox.entries + 1, finishOutbox.count * sizeof(PendingFinish));
+  finishOutbox.entries[finishOutbox.count] = {};
+  if (!saveFinishOutbox()) finishOutbox = previous;
+  nextFinishAttemptMs = millis();
 }
 
-// Called on start gate when finish gate reports the second (rear) wheel.
-void onFinishWheel2Received(unsigned long correctedMs) {
-  for (size_t i = 0; i < queue.size(); i++) {
-    RunRecord* run = queue.at(i);
-    if (run && run->status == RunStatus::FinishedAwaitingWheel2) {
-      run->finishWheel2TriggeredAtMs = correctedMs;
-      unsigned long crossingMs = correctedMs - run->finishTriggeredAtMs;
-      GateLog::info("WHEEL", "Finish rear wheel: crossing=" + String(crossingMs / 1000.0F, 3) + "s");
-      run->status = RunStatus::Finished;
-      eventStore.logRunSummary(*run, falseStartDetected, config.officialTrigger);
-      eventStore.logEvent("run_completed", run->runId, run->riderId, correctedMs);
-      falseStartDetected = false;
-      falseStartTriggeredAtMs = 0;
+void sendPendingFinish(unsigned long now) {
+  if (!espNowReady || finishOutbox.count == 0 || static_cast<long>(now - nextFinishAttemptMs) < 0) return;
+  nextFinishAttemptMs = now + FINISH_RETRY_MS;
+
+  uint32_t startClockId;
+  int32_t offsetMs;
+  readFinishClock(startClockId, offsetMs);
+  if (startClockId == 0) return;  // Discover and synchronize before replaying.
+
+  PendingFinish& entry = finishOutbox.entries[0];
+  if (entry.startClockId != startClockId) {
+    if (entry.captureBootId != bootId) {
+      GateLog::info("FINISH", "Saved crossing has no timestamp on the current start clock");
+      removePendingFinish();
       return;
     }
+    // The crossing preceded synchronization. Its original local clock is still running.
+    entry.startClockId = startClockId;
+    entry.crossedAtMs = entry.localMs + offsetMs;
+    saveFinishOutbox();
   }
-  GateLog::info("WHEEL", "Received finish wheel2 but no FinishedAwaitingWheel2 run");
+
+  const FinishReport report{EspNowMsgType::FinishReport, entry.startClockId, entry.crossedAtMs};
+  esp_now_send(peerMacBytes, reinterpret_cast<const uint8_t*>(&report), sizeof(report));
+}
+
+bool applyFinishReport(const FinishPacket& packet) {
+  const FinishReport& report = packet.report;
+  if (report.startClockId != bootId) return false;
+
+  RunRecord* run = queue.find(activeRunId);
+  if (!run || run->status == RunStatus::Finished) return true;
+  if (run->status != RunStatus::OnCourse) {
+    // Allow the start task to consume the launch edge before a retry arrives.
+    return static_cast<int32_t>(report.crossedAtMs - run->queuedAtMs) < 0;
+  }
+
+  if (!finishTimeInCourse(report.crossedAtMs, run->startTriggeredAtMs)) return true;
+  if (finishTimeAheadOfReceiver(report.crossedAtMs, packet.receivedAtMs)) return false;
+
+  run->finishTriggeredAtMs = report.crossedAtMs;
+  if (!eventStore.logRunSummary(*run, falseStartDetected)) {
+    run->finishTriggeredAtMs = 0;
+    return false;
+  }
+
+  run->status = RunStatus::Finished;
+  const unsigned long courseMs = run->finishTriggeredAtMs - run->startTriggeredAtMs;
+  const unsigned long totalMs = falseStartDetected ? courseMs + PENALTY_MS
+                                                   : run->finishTriggeredAtMs - run->goAtMs;
+  buzzerTone(1500, 500);
+  eventStore.logEvent("finish_triggered", run->runId, run->riderId, report.crossedAtMs);
+  eventStore.logEvent("run_completed", run->runId, run->riderId, report.crossedAtMs);
+  GateLog::info("FINISH", "Course: " + String(courseMs / 1000.0F, 3) +
+    "s, total: " + String(totalMs / 1000.0F, 3) + "s");
+  return true;
+}
+
+void processFinishInbox() {
+  FinishPacket packet;
+  while (xQueueReceive(finishInbox, &packet, 0) == pdTRUE) {
+    if (!espNowReady || memcmp(packet.mac, peerMacBytes, sizeof(packet.mac)) != 0) continue;
+    if (packet.report.type == EspNowMsgType::FinishReport && config.role == GateRole::Start) {
+      if (!applyFinishReport(packet)) continue;
+      packet.report.type = EspNowMsgType::FinishAck;
+      esp_now_send(packet.mac, reinterpret_cast<const uint8_t*>(&packet.report), sizeof(packet.report));
+    } else if (packet.report.type == EspNowMsgType::FinishAck && config.role == GateRole::Finish &&
+               finishOutbox.count > 0) {
+      const PendingFinish& entry = finishOutbox.entries[0];
+      if (packet.report.startClockId == entry.startClockId && packet.report.crossedAtMs == entry.crossedAtMs)
+        removePendingFinish();
+    }
+  }
 }
 
 void autoRegisterPeer(const uint8_t* mac, const String& senderMac) {
@@ -724,38 +665,43 @@ void autoRegisterPeer(const uint8_t* mac, const String& senderMac) {
 }
 
 void onEspNowRecv(const uint8_t* mac, const uint8_t* data, int len) {
-  if (len < 1) return;  // need at least the type byte
+  if (len < 1 || firmwareUpdates.receive(mac, data, len)) return;
   EspNowMsgType msgType = (EspNowMsgType)data[0];
 
-  // Handle RiderSync before the size check (different struct size)
-  if (msgType == EspNowMsgType::RiderSync && len >= (int)sizeof(RiderSyncMsg)) {
-    if (config.gateNumber == 1) return;  // start gate ignores
-    const RiderSyncMsg* msg = (const RiderSyncMsg*)data;
-
-    if (msg->totalCount == 0) {
-      riderStore.clearAll();
-      eventStore.exportRiders(riderStore);
-      sendRiderSyncAck(mac);
-      GateLog::info("RIDERS", "Cleared all riders (synced from start)");
-      return;
+  if (msgType == EspNowMsgType::StoragePolicy) {
+    if (config.role != GateRole::Start && len == sizeof(StoragePolicyMsg) && storagePolicyQueue) {
+      StoragePolicyPacket packet{};
+      memcpy(packet.mac, mac, sizeof(packet.mac));
+      memcpy(&packet.policy, data, sizeof(packet.policy));
+      xQueueOverwrite(storagePolicyQueue, &packet);
     }
+    return;
+  }
 
-    // On first rider (index 0), clear existing to rebuild
-    if (msg->index == 0) {
-      riderStore.clearAll();
-    }
+  if (msgType == EspNowMsgType::FinishReport || msgType == EspNowMsgType::FinishAck) {
+    if (len != static_cast<int>(sizeof(FinishReport))) return;
+    FinishPacket packet{};
+    packet.receivedAtMs = millis();
+    memcpy(packet.mac, mac, sizeof(packet.mac));
+    memcpy(&packet.report, data, sizeof(packet.report));
+    xQueueSend(finishInbox, &packet, 0);  // If full, the sender retries without an ACK.
+    return;
+  }
 
-    RiderEntry entry;
-    entry.tagId = String(msg->tagId);
-    entry.displayName = String(msg->displayName);
-    entry.riderId = "rider-" + entry.tagId;
-    riderStore.save(entry);
-
-    if (msg->index == msg->totalCount - 1) {
-      eventStore.exportRiders(riderStore);
-      sendRiderSyncAck(mac);
-      GateLog::info("RIDERS", "Synced " + String(msg->totalCount) + " riders from start gate");
-    }
+  if (msgType == EspNowMsgType::RiderSync) {
+    if (config.role == GateRole::Start || len != sizeof(RiderSyncMsg) || !riderInbox) return;
+    RiderSyncPacket packet{};
+    memcpy(&packet.message, data, sizeof(packet.message));
+    const auto& message = packet.message;
+    if (message.totalCount > RiderStore::kCapacity ||
+        (message.totalCount == 0 && message.index != 0) ||
+        (message.totalCount != 0 &&
+         (message.index >= message.totalCount || message.tagId[0] == 0 ||
+          !memchr(message.tagId, 0, sizeof(message.tagId)) ||
+          !memchr(message.displayName, 0, sizeof(message.displayName))))) return;
+    memcpy(packet.mac, mac, sizeof(packet.mac));
+    packet.receivedAt = millis();
+    xQueueSend(riderInbox, &packet, 0);
     return;
   }
 
@@ -778,21 +724,22 @@ void onEspNowRecv(const uint8_t* mac, const uint8_t* data, int len) {
   }
 
   if (msgType == EspNowMsgType::ClockSyncAck && len >= (int)sizeof(ClockSyncAckMsg)) {
-    if (config.gateNumber != 1) return;  // only start gate tracks peer clock validation
+    if (config.role != GateRole::Start || !espNowReady ||
+        memcmp(mac, peerMacBytes, sizeof(peerMacBytes)) != 0) return;
     const ClockSyncAckMsg* ack = (const ClockSyncAckMsg*)data;
+    const uint32_t receivedAt = millis();
+    const PeerClockAcknowledgement acknowledgement{
+      receivedAt, ack->appliedOffsetMs, static_cast<int32_t>(receivedAt - ack->peerCorrectedMs), ack->rttMs
+    };
+    const bool acceptable = peerClockDifferenceWithinTolerance(acknowledgement.differenceMs);
+    portENTER_CRITICAL(&peerClockLock);
+    lastPeerClockAck = acknowledgement;
+    portEXIT_CRITICAL(&peerClockLock);
 
-    lastClockSyncAckMac = macToString(mac);
-    lastClockSyncAppliedOffsetMs = ack->appliedOffsetMs;
-    lastClockSyncDifferenceMs = (long)millis() - (long)ack->peerCorrectedMs;
-    lastClockSyncAckRttMs = ack->rttMs;
-    lastClockSyncAckAtMs = millis();
-    pendingClockSyncConfirmed = pendingClockSyncStartedAtMs > 0
-      && labs(lastClockSyncDifferenceMs) <= (long)CLOCK_SYNC_ACCEPTABLE_DIFF_MS;
-
-    GateLog::info("SYNC", "Peer " + lastClockSyncAckMac + " ack offset="
-      + String(lastClockSyncAppliedOffsetMs) + "ms diff=" + String(lastClockSyncDifferenceMs)
-      + "ms rtt=" + String(lastClockSyncAckRttMs) + "ms"
-      + (pendingClockSyncConfirmed ? " acceptable" : " outside tolerance"));
+    GateLog::info("SYNC", "Peer " + macToString(mac) + " ack offset="
+      + String(acknowledgement.appliedOffsetMs) + "ms diff=" + String(acknowledgement.differenceMs)
+      + "ms rtt=" + String(acknowledgement.rttMs) + "ms"
+      + (acceptable ? " acceptable" : " outside tolerance"));
     return;
   }
 
@@ -805,6 +752,8 @@ void onEspNowRecv(const uint8_t* mac, const uint8_t* data, int len) {
   if (config.gateNumber != 1) {
     if (payload->type == EspNowMsgType::Ping) {
       const String& senderMac = macStr;
+      if (firmwareUpdates.hasPairedWifi() &&
+          memcmp(mac, peerMacBytes, sizeof(peerMacBytes)) != 0) return;
       bool configChanged = false;
 
       // Auto-discover start gate MAC
@@ -836,58 +785,47 @@ void onEspNowRecv(const uint8_t* mac, const uint8_t* data, int len) {
       return;
     }
 
-    if (payload->type == EspNowMsgType::SyncRequest) {
-      // Respond immediately with T1 echoed + our local T2
-      unsigned long T2 = millis();
-      sendEspNowMsg(EspNowMsgType::SyncResponse, mac, payload->timestampMs, T2);
+    if (payload->type == EspNowMsgType::SyncRequest && config.role == GateRole::Finish &&
+        (!espNowReady || memcmp(mac, peerMacBytes, sizeof(peerMacBytes)) == 0)) {
+      const EspNowPayload response{EspNowMsgType::SyncResponse, payload->timestampMs,
+                                   static_cast<uint32_t>(millis())};
+      if (!espNowReady) autoRegisterPeer(mac, macStr);
+      esp_now_send(mac, reinterpret_cast<const uint8_t*>(&response), sizeof(response));
       return;
     }
 
-    if (payload->type == EspNowMsgType::SyncConfirm) {
-      // payload->timestampMs = start gate's millis at send
-      // payload->timestampMs2 = RTT in ms
-      unsigned long rttMs = payload->timestampMs2;
-      clockOffsetMs = (long)payload->timestampMs + (long)(rttMs / 2) - (long)millis();
+    if (payload->type == EspNowMsgType::SyncConfirm && len == static_cast<int>(sizeof(ClockSyncConfirmMsg)) &&
+        espNowReady && memcmp(mac, peerMacBytes, sizeof(peerMacBytes)) == 0) {
+      ClockSyncConfirmMsg confirmation;
+      memcpy(&confirmation, data, sizeof(confirmation));
+      portENTER_CRITICAL(&finishClockLock);
+      clockOffsetMs = confirmation.peerOffsetMs;
+      finishStartClockId = confirmation.startClockId;
+      portEXIT_CRITICAL(&finishClockLock);
       clockSynced = true;
-      sendClockSyncAck(mac, rttMs);
-      GateLog::info("SYNC", "Clock synced: offset=" + String(clockOffsetMs) + "ms RTT=" + String(rttMs) + "ms");
+      sendClockSyncAck(mac, payload->timestampMs2);
+      GateLog::info("SYNC", "Clock synced: offset=" + String(clockOffsetMs) + "ms");
       return;
     }
 
-    if (payload->type == EspNowMsgType::Calibrate) {
-      GateLog::info("CAL", "Remote calibration requested by start gate");
-      pendingCalibration = true;
-      return;
-    }
     return;
   }
 
-  // --- Start gate handlers ---
-  // Auto-register any responding peer so placeholder MACs get replaced
-  autoRegisterPeer(mac, macStr);
-
-  if (payload->type == EspNowMsgType::SyncResponse) {
-    unsigned long T4 = millis();
-    unsigned long T1 = payload->timestampMs;   // our original T1 echoed back
-    unsigned long rttMs = T4 - T1;
+  if (payload->type == EspNowMsgType::SyncResponse && payload->timestampMs == syncT1 &&
+      (!espNowReady || memcmp(mac, peerMacBytes, sizeof(peerMacBytes)) == 0)) {
+    const unsigned long receivedAt = millis();
+    const unsigned long rttMs = receivedAt - payload->timestampMs;
+    if (rttMs > MAX_SYNC_RTT_MS) return;
+    autoRegisterPeer(mac, macStr);
     lastRttMs = rttMs;
-    lastSyncAtMs = T4;
-    // Send confirm with our current time and the RTT
-    sendEspNowMsg(EspNowMsgType::SyncConfirm, mac, millis(), rttMs);
+    lastSyncAtMs = receivedAt;
+    const ClockSyncConfirmMsg confirmation{
+      {EspNowMsgType::SyncConfirm, static_cast<uint32_t>(receivedAt), static_cast<uint32_t>(rttMs)},
+      bootId,
+      finishClockOffset(payload->timestampMs, receivedAt, payload->timestampMs2)
+    };
+    esp_now_send(mac, reinterpret_cast<const uint8_t*>(&confirmation), sizeof(confirmation));
     GateLog::info("SYNC", "Confirmed: RTT=" + String(rttMs) + "ms");
-    return;
-  }
-
-  if (payload->type == EspNowMsgType::FinishTrigger) {
-    GateLog::info("ESP-NOW", "Finish trigger from " + String(macStr));
-    // Stamp with start gate's own millis() — authoritative clock per design.
-    // ESP-Now latency (~5-15ms) is acceptable measurement error.
-    onFinishReceived(millis());
-  }
-
-  if (payload->type == EspNowMsgType::FinishWheel2) {
-    GateLog::info("ESP-NOW", "Finish wheel2 from " + String(macStr));
-    onFinishWheel2Received(millis());
   }
 }
 
@@ -922,11 +860,12 @@ void initEspNow() {
 }
 
 bool hasStaConnection() {
-  return staIp.toString() != "0.0.0.0";
+  return WiFi.status() == WL_CONNECTED && uint32_t(WiFi.localIP()) != 0;
 }
 
 void printHelp() {
-  GateLog::print("Commands: status | wifi | calibrate | adc | reboot | scan=<tagId>");
+  GateLog::print("Commands: status | wifi | sensor | reboot | scan=<tagId> | ota trust <public-key> | ota forget <gate>");
+  GateLog::print("Gate Wi-Fi pairing: ota pair <gate-number> on Start | ota join <profile> or ota leave on the peer");
   GateLog::print("Console API: api status | api config | api config/wifi <json> | api config/time <json> | api config/mac <json> | api riders | api riders/add <json> | api riders/delete <json> | api ping");
 }
 
@@ -936,8 +875,8 @@ void printStatus() {
   GateLog::print("AP Password: " + String(config.apPassword.length() > 0 ? config.apPassword : "<open>"));
   GateLog::print("AP IP: " + apIp.toString());
   GateLog::print("MAC: " + WiFi.macAddress());
-  GateLog::print("STA SSID: " + String(config.staSsid.length() > 0 ? config.staSsid : "<not configured>"));
-  GateLog::print("STA IP: " + staIp.toString());
+  GateLog::print("STA SSID: " + (hasStaConnection() ? WiFi.SSID() : String("<disconnected>")));
+  GateLog::print("STA IP: " + WiFi.localIP().toString());
 }
 
 void printWifiStatus() {
@@ -945,14 +884,9 @@ void printWifiStatus() {
   GateLog::info("WIFI", "AP SSID: " + config.deviceId);
   GateLog::info("WIFI", "AP Password: " + String(config.apPassword.length() > 0 ? config.apPassword : "<open>"));
   GateLog::info("WIFI", "AP IP: " + apIp.toString());
-  if (config.staSsid.length() > 0 && hasStaConnection()) {
-    GateLog::info("WIFI", "Station network " + config.staSsid + " available at http://" + staIp.toString());
+  if (hasStaConnection()) {
+    GateLog::info("WIFI", "Station network " + WiFi.SSID() + " available at http://" + WiFi.localIP().toString());
   }
-}
-
-void applySensorThresholds() {
-  startSensor = SensorGate(config.startThreshold);
-  finishSensor = SensorGate(config.finishThreshold);
 }
 
 void startWifi() {
@@ -963,10 +897,19 @@ void startWifi() {
   yield();
 
   const uint8_t gateIpOctet = config.gateNumber > 0 ? config.gateNumber : 1;
-  const IPAddress apStaticIp(192, 168, 4, gateIpOctet);
-  const IPAddress apGateway(192, 168, 4, 1);
+  const bool pairedWifi = firmwareUpdates.hasPairedWifi();
+  const IPAddress apStaticIp(192, 168, pairedWifi ? 5 : 4, gateIpOctet);
+  const IPAddress apGateway = pairedWifi ? apStaticIp : IPAddress(192, 168, 4, 1);
   const IPAddress apSubnet(255, 255, 255, 0);
-  WiFi.softAPConfig(apStaticIp, apGateway, apSubnet);
+  // The network's low host numbers belong to gates, outside the DHCP pool.
+  const IPAddress leaseStart = config.role == GateRole::Start
+      ? GateWifiPairing::hostAddress(apStaticIp, apSubnet, GateWifiPairing::kGateCount + 4)
+      : IPAddress();
+  if (!WiFi.softAPConfig(apStaticIp, apGateway, apSubnet, leaseStart)) {
+    apIp = IPAddress();
+    GateLog::info("WIFI", "Could not configure the access point address and DHCP pool");
+    return;
+  }
   yield();
 
   bool apStarted = false;
@@ -979,10 +922,14 @@ void startWifi() {
   apIp = apStarted ? WiFi.softAPIP() : IPAddress(0, 0, 0, 0);
   yield();
 
-  staIp = IPAddress(0, 0, 0, 0);
-  if (config.staSsid.length() > 0) {
+  if (pairedWifi || config.staSsid.length() > 0) {
     WiFi.setHostname(config.deviceId.c_str());
-    WiFi.begin(config.staSsid.c_str(), config.staPassword.c_str());
+    if (pairedWifi) {
+      firmwareUpdates.connectPairedWifi();
+    } else {
+      WiFi.config(IPAddress(), IPAddress(), IPAddress());
+      WiFi.begin(config.staSsid.c_str(), config.staPassword.c_str());
+    }
     yield();
     const unsigned long startedAt = millis();
     while (WiFi.status() != WL_CONNECTED && millis() - startedAt < 3000UL) {
@@ -991,15 +938,12 @@ void startWifi() {
     }
     yield();
 
-    if (WiFi.status() == WL_CONNECTED) {
-      staIp = WiFi.localIP();
-    }
   }
   yield();
 }
 
 bool validPassword(const String& password) {
-  return password.length() == 0 || password.length() >= 8;
+  return password.isEmpty() || (password.length() >= 8 && password.length() <= 63);
 }
 
 static const char* runStatusName(RunStatus s) {
@@ -1011,7 +955,6 @@ static const char* runStatusName(RunStatus s) {
     case RunStatus::Finished:               return "Finished";
     case RunStatus::TimedOut:               return "TimedOut";
     case RunStatus::Cancelled:              return "Cancelled";
-    case RunStatus::FinishedAwaitingWheel2: return "FinishedAwaitingWheel2";
     default:                                return "Unknown";
   }
 }
@@ -1020,13 +963,21 @@ String statusJson() {
   JsonDocument doc;
   doc["deviceId"] = config.deviceId;
   doc["deviceLabel"] = config.deviceLabel;
+  doc["firmwareVersion"] = firmwareUpdates.version();
   doc["role"] = gateRoleName(config.role);
   doc["mac"] = WiFi.macAddress();
   doc["uptimeMs"] = millis();
   doc["apSsid"] = config.deviceId;
   doc["apIp"] = apIp.toString();
-  doc["staSsid"] = config.staSsid;
-  doc["staIp"] = staIp.toString();
+  doc["staSsid"] = firmwareUpdates.hasPairedWifi() ? WiFi.SSID() : config.staSsid;
+  doc["staIp"] = hasStaConnection() ? WiFi.localIP().toString() : "0.0.0.0";
+  doc["gateNumber"] = config.gateNumber;
+  JsonArray consoles = doc["gateConsoles"].to<JsonArray>();
+  auto localConsole = consoles.add<JsonObject>();
+  localConsole["gate"] = config.gateNumber;
+  const IPAddress consoleIp = firmwareUpdates.hasPairedWifi() && hasStaConnection() ? WiFi.localIP() : apIp;
+  if (uint32_t(consoleIp) != 0) localConsole["address"] = consoleIp.toString();
+  firmwareUpdates.addPeerConsoles(consoles, config.gateNumber);
   doc["startThreshold"] = config.startThreshold;
   doc["finishThreshold"] = config.finishThreshold;
   doc["line2Threshold"] = config.line2Threshold;
@@ -1050,22 +1001,13 @@ String statusJson() {
     entry["riderName"] = run->riderName;
     entry["status"] = runStatusName(run->status);
     JsonObject metrics = entry["metrics"].to<JsonObject>();
-    // Official start timestamp respects officialTrigger setting (same as logRunSummary)
-    unsigned long officialStartMs = run->startTriggeredAtMs;
-    if (config.officialTrigger == "second" && run->line2TriggeredAtMs > 0)
-      officialStartMs = run->line2TriggeredAtMs;
-    if (run->goAtMs > 0 && officialStartMs > 0)
-      metrics["reactionMs"] = (long)officialStartMs - (long)run->goAtMs;
-    else
-      metrics["reactionMs"] = nullptr;
-    if (run->startTriggeredAtMs > 0 && run->line2TriggeredAtMs > 0)
-      metrics["launchMs"] = (long)(run->line2TriggeredAtMs - run->startTriggeredAtMs);
-    else
-      metrics["launchMs"] = nullptr;
-    if (officialStartMs > 0 && run->finishTriggeredAtMs > 0)
-      metrics["courseMs"] = (long)(run->finishTriggeredAtMs - officialStartMs);
-    else
-      metrics["courseMs"] = nullptr;
+    metrics["reactionMs"] = nullptr;
+    metrics["courseMs"] = nullptr;
+    if (run->startTriggeredAtMs != 0) {
+      metrics["reactionMs"] = static_cast<int32_t>(run->startTriggeredAtMs - run->goAtMs);
+      if (run->finishTriggeredAtMs != 0)
+        metrics["courseMs"] = run->finishTriggeredAtMs - run->startTriggeredAtMs;
+    }
   }
 
   String payload;
@@ -1073,25 +1015,23 @@ String statusJson() {
   return payload;
 }
 
-String configJson() {
+String configJson(bool includePasswords = false) {
   JsonDocument doc;
   doc["deviceId"] = config.deviceId;
   doc["deviceLabel"] = config.deviceLabel;
   doc["gateNumber"] = config.gateNumber;
   doc["role"] = gateRoleName(config.role);
-  doc["apPassword"] = config.apPassword;
+  doc["apPassword"] = includePasswords ? config.apPassword : "***";
   doc["staSsid"] = config.staSsid;
-  doc["staPassword"] = config.staPassword;
+  doc["staPassword"] = includePasswords ? config.staPassword : "***";
   doc["startThreshold"] = config.startThreshold;
   doc["finishThreshold"] = config.finishThreshold;
   doc["line2Threshold"] = config.line2Threshold;
   doc["triggerDelta"] = config.triggerDelta;
   doc["countdownSeconds"] = config.countdownSeconds;
+  doc["retentionDays"] = config.retentionDays;
   doc["wifiChannel"] = config.wifiChannel;
   doc["peerMac"] = config.peerMac;
-  doc["dualTriggerEnabled"] = config.dualTriggerEnabled;
-  doc["wheelTrackTimeoutMs"] = config.wheelTrackTimeoutMs;
-  doc["officialTrigger"] = config.officialTrigger;
 
   String payload;
   serializeJson(doc, payload);
@@ -1198,39 +1138,7 @@ String updateTimeConfigFromJson(const String& body) {
   }
 
   config = configStore.save(next);
-  applySensorThresholds();
-  triggerDelta = config.triggerDelta;
   return R"({"ok":true})";
-}
-
-String updateWheelTrackConfigFromJson(const String& body) {
-  JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, body);
-  if (error) {
-    return R"({"error":"Invalid JSON"})";
-  }
-
-  GateConfig next = config;
-  if (doc["enabled"].is<bool>()) next.dualTriggerEnabled = doc["enabled"].as<bool>();
-  if (doc["timeoutMs"].is<int>()) next.wheelTrackTimeoutMs = doc["timeoutMs"].as<int>();
-  if (doc["officialTrigger"].is<String>()) next.officialTrigger = doc["officialTrigger"].as<String>();
-
-  if (next.wheelTrackTimeoutMs < 500 || next.wheelTrackTimeoutMs > 10000) {
-    return R"({"error":"timeoutMs must be 500-10000"})";
-  }
-  if (next.officialTrigger != "first" && next.officialTrigger != "second") {
-    return R"({"error":"officialTrigger must be \"first\" or \"second\""})";
-  }
-
-  config = configStore.save(next);
-  JsonDocument resp;
-  resp["ok"] = true;
-  resp["dualTriggerEnabled"] = config.dualTriggerEnabled;
-  resp["wheelTrackTimeoutMs"] = config.wheelTrackTimeoutMs;
-  resp["officialTrigger"] = config.officialTrigger;
-  String payload;
-  serializeJson(resp, payload);
-  return payload;
 }
 
 String updateWifiConfigFromJson(const String& body) {
@@ -1247,7 +1155,7 @@ String updateWifiConfigFromJson(const String& body) {
   if (doc["wifiChannel"].is<int>()) next.wifiChannel = doc["wifiChannel"].as<int>();
 
   if (!validPassword(next.apPassword)) {
-    return R"({"error":"apPassword must be empty or >=8 chars"})";
+    return R"({"error":"apPassword must be empty or 8-63 bytes"})";
   }
   if (next.wifiChannel < 1 || next.wifiChannel > 13) {
     return R"({"error":"wifiChannel must be 1-13"})";
@@ -1386,6 +1294,7 @@ void sendCompressedAsset(int statusCode, const char* contentType, const uint8_t*
 }
 
 void handleRoot() {
+  server.sendHeader("X-Frame-Options", "DENY");
   sendCompressedAsset(200, "text/html; charset=utf-8", index_html_data, index_html_len);
 }
 
@@ -1440,10 +1349,6 @@ void handlePutConfigWifi() {
 
 void handlePutConfigTime() {
   sendJsonOperation(HTTP_PUT, updateTimeConfigFromJson);
-}
-
-void handlePutConfigWheelTrack() {
-  sendJsonOperation(HTTP_PUT, updateWheelTrackConfigFromJson);
 }
 
 void handlePutConfigMac() {
@@ -1515,6 +1420,7 @@ void handlePostFactoryReset() {
 
   // Clear config NVS namespace
   { Preferences prefs; prefs.begin("mtb-gate", false); prefs.clear(); prefs.end(); }
+  FirmwareUpdates::clearConfiguration();
   // Clear riders NVS namespace
   { Preferences prefs; prefs.begin("riders", false); prefs.clear(); prefs.end(); }
   // Wipe LittleFS (events, sessions, rider exports)
@@ -1537,6 +1443,20 @@ void handlePostPeerPing() {
   sendPeerCommandOk("ESP-NOW discovery ping broadcast");
 }
 
+void addReportedClockState(JsonDocument& doc, const char* syncedKey, const char* offsetKey) {
+  if (config.role != GateRole::Start) {
+    doc[syncedKey] = clockSynced;
+    doc[offsetKey] = clockOffsetMs;
+    return;
+  }
+
+  const auto acknowledgement = peerClockAcknowledgement();
+  const bool synced = peerClockAcknowledgementIsCurrent(millis(), acknowledgement.receivedAtMs,
+                                                         acknowledgement.differenceMs);
+  doc[syncedKey] = synced;
+  doc[offsetKey] = synced ? acknowledgement.appliedOffsetMs : 0;
+}
+
 void handlePostPeerTest() {
   if (server.method() != HTTP_POST) {
     sendJsonError(405, "Method not allowed");
@@ -1556,8 +1476,7 @@ void handlePostPeerTest() {
   long syncAgo = lastSyncAtMs > 0 ? (long)(millis() - lastSyncAtMs) : -1;
   doc["lastSyncAgoMs"] = syncAgo;
   doc["reachable"] = syncAgo >= 0 && syncAgo < 60000;
-  doc["clockSynced"] = clockSynced;
-  doc["clockOffsetMs"] = clockOffsetMs;
+  addReportedClockState(doc, "clockSynced", "clockOffsetMs");
   doc["message"] = (syncAgo >= 0 && syncAgo < 60000)
     ? "Peer reachable (RTT " + String(lastRttMs) + "ms)"
     : "Peer NOT reachable - check channel and distance";
@@ -1573,24 +1492,25 @@ void handlePostPeerSync() {
   }
   if (!requireStartGateForPeerCommand() || !requireEspNowForPeerCommand() || !requireConnectedPeerForPeerCommand()) return;
 
-  pendingClockSyncStartedAtMs = millis();
-  pendingClockSyncConfirmed = false;
-  lastClockSyncAckMac = "";
-  lastClockSyncAppliedOffsetMs = 0;
-  lastClockSyncDifferenceMs = 0;
-  lastClockSyncAckRttMs = 0;
-  lastClockSyncAckAtMs = 0;
+  const uint32_t requestStartedAt = millis();
+  portENTER_CRITICAL(&peerClockLock);
+  lastPeerClockAck = {};
+  portEXIT_CRITICAL(&peerClockLock);
 
   sendSyncRequest();
 
-  while (!pendingClockSyncConfirmed && millis() - pendingClockSyncStartedAtMs < CLOCK_SYNC_ACK_TIMEOUT_MS) {
+  PeerClockAcknowledgement acknowledgement{};
+  bool acceptable = false;
+  while (true) {
+    acknowledgement = peerClockAcknowledgement();
+    acceptable = acknowledgement.receivedAtMs != 0 &&
+      peerClockDifferenceWithinTolerance(acknowledgement.differenceMs);
+    if (acceptable || millis() - requestStartedAt >= CLOCK_SYNC_ACK_TIMEOUT_MS) break;
     delay(10);
-    yield();
   }
 
-  const bool acceptable = pendingClockSyncConfirmed
-    && labs(lastClockSyncDifferenceMs) <= (long)CLOCK_SYNC_ACCEPTABLE_DIFF_MS;
-  const bool initialCheckCompleted = lastSyncAtMs >= pendingClockSyncStartedAtMs;
+  const bool initialCheckCompleted = lastSyncAtMs != 0 &&
+    static_cast<int32_t>(lastSyncAtMs - requestStartedAt) >= 0;
 
   JsonDocument doc;
   doc["ok"] = acceptable;
@@ -1606,17 +1526,18 @@ void handlePostPeerSync() {
 
   JsonObject update = doc["update"].to<JsonObject>();
   update["sent"] = initialCheckCompleted;
-  update["requestStartedAtMs"] = pendingClockSyncStartedAtMs;
+  update["requestStartedAtMs"] = requestStartedAt;
 
   JsonObject confirmation = doc["confirmation"].to<JsonObject>();
-  confirmation["confirmed"] = pendingClockSyncConfirmed;
+  confirmation["confirmed"] = acceptable;
   confirmation["acceptable"] = acceptable;
   confirmation["acceptableDifferenceMs"] = CLOCK_SYNC_ACCEPTABLE_DIFF_MS;
-  confirmation["peerMac"] = lastClockSyncAckMac;
-  confirmation["appliedOffsetMs"] = lastClockSyncAppliedOffsetMs;
-  confirmation["differenceMs"] = lastClockSyncDifferenceMs;
-  confirmation["rttMs"] = lastClockSyncAckRttMs;
-  confirmation["ackAgeMs"] = lastClockSyncAckAtMs > 0 ? (long)(millis() - lastClockSyncAckAtMs) : -1;
+  confirmation["peerMac"] = acknowledgement.receivedAtMs > 0 ? config.peerMac : "";
+  confirmation["appliedOffsetMs"] = acknowledgement.appliedOffsetMs;
+  confirmation["differenceMs"] = acknowledgement.differenceMs;
+  confirmation["rttMs"] = acknowledgement.rttMs;
+  confirmation["ackAgeMs"] = acknowledgement.receivedAtMs > 0
+    ? (long)(millis() - acknowledgement.receivedAtMs) : -1;
   confirmation["timeoutMs"] = CLOCK_SYNC_ACK_TIMEOUT_MS;
 
   String payload;
@@ -1637,8 +1558,7 @@ void handlePostPeerClock() {
   doc["message"] = "Clock sync request sent";
   doc["lastRttMs"] = lastRttMs;
   doc["lastSyncAgoMs"] = lastSyncAtMs > 0 ? millis() - lastSyncAtMs : -1;
-  doc["peerClockOffset"] = clockOffsetMs;
-  doc["peerClockSynced"] = clockSynced;
+  addReportedClockState(doc, "peerClockSynced", "peerClockOffset");
   String out;
   serializeJson(doc, out);
   sendJson(200, out);
@@ -1649,8 +1569,7 @@ void handleGetPeerClock() {
   doc["startGateMs"] = millis();
   doc["lastRttMs"] = lastRttMs;
   doc["lastSyncAgoMs"] = lastSyncAtMs > 0 ? (long)(millis() - lastSyncAtMs) : -1;
-  doc["peerClockOffset"] = clockOffsetMs;
-  doc["peerClockSynced"] = clockSynced;
+  addReportedClockState(doc, "peerClockSynced", "peerClockOffset");
   doc["role"] = gateRoleName(config.role);
   String out;
   serializeJson(doc, out);
@@ -1838,20 +1757,12 @@ void handleGetResults() {
     obj["status"] = runStatusName(run->status);
     obj["live"] = true;
     obj["queuedAtMs"] = run->queuedAtMs;
-    // Official start respects the configured trigger wheel
-    unsigned long officialStartMs = run->startTriggeredAtMs;
-    if (config.officialTrigger == "second" && run->line2TriggeredAtMs > 0)
-      officialStartMs = run->line2TriggeredAtMs;
-    if (run->goAtMs > 0 && officialStartMs > 0)
-      obj["reactionMs"] = (long)officialStartMs - (long)run->goAtMs;
-    if (run->startTriggeredAtMs > 0 && run->line2TriggeredAtMs > 0)
-      obj["launchMs"] = (long)(run->line2TriggeredAtMs - run->startTriggeredAtMs);
-    if (officialStartMs > 0 && run->finishTriggeredAtMs > 0)
-      obj["courseMs"] = (long)(run->finishTriggeredAtMs - officialStartMs);
-    if (run->line2TriggeredAtMs > 0 && run->startTriggeredAtMs > 0)
-      obj["startCrossingMs"] = (long)(run->line2TriggeredAtMs - run->startTriggeredAtMs);
-    if (run->finishWheel2TriggeredAtMs > 0 && run->finishTriggeredAtMs > 0)
-      obj["finishCrossingMs"] = (long)(run->finishWheel2TriggeredAtMs - run->finishTriggeredAtMs);
+    obj["falseStart"] = run->runId == activeRunId && falseStartDetected;
+    if (run->startTriggeredAtMs != 0) {
+      obj["reactionMs"] = static_cast<int32_t>(run->startTriggeredAtMs - run->goAtMs);
+      if (run->finishTriggeredAtMs != 0)
+        obj["courseMs"] = run->finishTriggeredAtMs - run->startTriggeredAtMs;
+    }
   }
 
   // Persisted runs (newest first, already JSON objects from getRunsJson)
@@ -1889,6 +1800,10 @@ void handlePostResults() {
   }
   if (config.role != GateRole::Start) {
     sendJsonError(409, "Start gate only");
+    return;
+  }
+  if (firmwareUpdates.blocksTiming()) {
+    sendJsonError(409, "Firmware update in progress");
     return;
   }
   JsonDocument body;
@@ -1989,6 +1904,123 @@ void handleGetSessions() {
   sendJson(200, eventStore.getSessionsJson());
 }
 
+bool storageClockReady() {
+  return time(nullptr) >= static_cast<time_t>(MIN_STORAGE_UNIX_TIME);
+}
+
+bool storagePolicyReady() {
+  return config.role == GateRole::Start ||
+         (espNowReady && memcmp(storagePolicySource, peerMacBytes, sizeof(peerMacBytes)) == 0);
+}
+
+bool saveStoragePolicy(uint16_t days) {
+  if (days == config.retentionDays) return true;
+  if (!configStore.saveRetentionDays(days)) return false;
+  config.retentionDays = days;
+  storageCheckPending = true;
+  return true;
+}
+
+bool validStorageTime(uint32_t unixTime) {
+  return unixTime >= MIN_STORAGE_UNIX_TIME &&
+         static_cast<uint64_t>(unixTime) <= static_cast<uint64_t>(std::numeric_limits<time_t>::max());
+}
+
+void receiveStoragePolicy() {
+  StoragePolicyPacket packet{};
+  if (xQueueReceive(storagePolicyQueue, &packet, 0) != pdTRUE ||
+      !espNowReady || memcmp(packet.mac, peerMacBytes, sizeof(packet.mac)) != 0 ||
+      packet.policy.retentionDays > MAX_RETENTION_DAYS ||
+      !saveStoragePolicy(packet.policy.retentionDays)) return;
+
+  if (!storagePolicyReady()) storageCheckPending = true;
+  memcpy(storagePolicySource, packet.mac, sizeof(storagePolicySource));
+  if (!storageClockReady() && validStorageTime(packet.policy.unixTime)) {
+    const timeval clock = {static_cast<time_t>(packet.policy.unixTime), 0};
+    if (settimeofday(&clock, nullptr) == 0) storageCheckPending = true;
+  }
+}
+
+String storageConfigJson() {
+  JsonDocument doc;
+  doc["retentionDays"] = config.retentionDays;
+  doc["clockReady"] = storageClockReady();
+  doc["managedByStart"] = config.role != GateRole::Start;
+  doc["retentionSynced"] = storagePolicyReady();
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+void handleGetStorageConfig() {
+  sendJson(200, storageConfigJson());
+}
+
+void handlePutStorageConfig() {
+  if (config.role != GateRole::Start) {
+    sendJsonError(403, "Change archive retention on the Start Gate");
+    return;
+  }
+  JsonDocument doc;
+  if (deserializeJson(doc, server.arg("plain")) || !doc["retentionDays"].is<unsigned int>() ||
+      doc["retentionDays"].as<unsigned int>() > MAX_RETENTION_DAYS) {
+    sendJsonError(400, "retentionDays must be a whole number from 0 to 3650");
+    return;
+  }
+
+  const uint16_t days = doc["retentionDays"].as<uint16_t>();
+  if (!saveStoragePolicy(days)) {
+    sendJsonError(500, "Could not save the retention setting");
+    return;
+  }
+  sendStoragePolicy();
+  sendJson(200, storageConfigJson());
+}
+
+void handlePutStorageClock() {
+  JsonDocument doc;
+  if (deserializeJson(doc, server.arg("plain")) || !doc["unixTime"].is<uint32_t>()) {
+    sendJsonError(400, "unixTime must be a Unix timestamp in seconds");
+    return;
+  }
+  const uint32_t unixTime = doc["unixTime"].as<uint32_t>();
+  if (!validStorageTime(unixTime)) {
+    sendJsonError(400, "unixTime is outside the supported date range");
+    return;
+  }
+
+  if (!storageClockReady()) {
+    const timeval clock = {static_cast<time_t>(unixTime), 0};
+    if (settimeofday(&clock, nullptr) != 0) {
+      sendJsonError(500, "Could not set the storage clock");
+      return;
+    }
+    storageCheckPending = true;
+    if (config.role == GateRole::Start) sendStoragePolicy();
+  }
+  sendJson(200, storageConfigJson());
+}
+
+void maintainStorage(unsigned long now) {
+  if (config.role != GateRole::Start) receiveStoragePolicy();
+  const bool connected = WiFi.status() == WL_CONNECTED && !firmwareUpdates.hasPairedWifi();
+  if (connected && !stationClockRequested)
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+  stationClockRequested = connected;
+
+  // Defer flash housekeeping while the start gate is timing a run.
+  if (activeRunId.length() > 0 || !storageClockReady()) return;
+  if (!storageCheckPending && static_cast<long>(now - nextStorageCheckMs) < 0) return;
+
+  if (storageCheckPending) eventStore.restartExpirationScan();
+  storageCheckPending = false;
+  const auto unixTime = static_cast<uint32_t>(time(nullptr));
+  eventStore.dateCurrentSession(unixTime);
+  const bool moreArchives = storagePolicyReady() &&
+      eventStore.pruneExpiredSessions(unixTime, config.retentionDays);
+  nextStorageCheckMs = millis() + (moreArchives ? 500UL : STORAGE_CHECK_INTERVAL_MS);
+}
+
 bool normalizeLittleFsPath(const String& input, String& out) {
   out = input;
   out.trim();
@@ -1996,7 +2028,11 @@ bool normalizeLittleFsPath(const String& input, String& out) {
   if (out.length() == 0) out = "/";
   if (!out.startsWith("/")) out = "/" + out;
   while (out.indexOf("//") >= 0) out.replace("//", "/");
-  if (out.indexOf("..") >= 0) return false;
+  if (out.indexOf("..") >= 0 || out.indexOf("/./") >= 0 || out.endsWith("/.")) return false;
+  for (size_t i = 0; i < out.length(); ++i) {
+    const unsigned char ch = out[i];
+    if (ch < 32 || ch == 127 || ch == '"') return false;
+  }
   if (out.length() > 1 && out.endsWith("/")) out.remove(out.length() - 1);
   return true;
 }
@@ -2039,17 +2075,25 @@ void handleGetFiles() {
   doc["usedBytes"] = LittleFS.usedBytes();
   JsonArray entries = doc["entries"].to<JsonArray>();
 
-  File entry = dir.openNextFile();
-  while (entry) {
-    String entryPath = String(entry.path());
-    if (!entryPath.startsWith("/")) entryPath = path == "/" ? "/" + entryPath : path + "/" + entryPath;
+  bool isDirectory;
+  String entryPath;
+  while (!(entryPath = dir.getNextFileName(&isDirectory)).isEmpty()) {
     JsonObject obj = entries.add<JsonObject>();
     obj["name"] = fileNameFromPath(entryPath);
     obj["path"] = entryPath;
-    obj["type"] = entry.isDirectory() ? "dir" : "file";
-    obj["size"] = entry.isDirectory() ? 0 : entry.size();
-    entry.close();
-    entry = dir.openNextFile();
+    obj["type"] = isDirectory ? "dir" : "file";
+    obj["deletable"] = eventStore.canDeleteArchivePath(entryPath);
+    if (isDirectory) {
+      obj["size"] = 0;
+      continue;
+    }
+
+    File file = LittleFS.open(entryPath, "r");
+    if (!file) continue;
+    obj["size"] = file.size();
+    const time_t modifiedAt = file.getLastWrite();
+    if (modifiedAt >= static_cast<time_t>(MIN_STORAGE_UNIX_TIME))
+      obj["modifiedAt"] = static_cast<uint32_t>(modifiedAt);
   }
   dir.close();
 
@@ -2096,6 +2140,43 @@ void handleGetFileView() {
   server.sendHeader("X-File-Truncated", truncated ? "true" : "false");
   sendNoCacheHeaders();
   server.send(200, contentTypeForPath(path), body);
+}
+
+void handleDownloadFile() {
+  String path;
+  if (!normalizeLittleFsPath(server.arg("path"), path)) {
+    sendJsonError(400, "Invalid path");
+    return;
+  }
+  File file = LittleFS.open(path, "r");
+  if (!file || file.isDirectory()) {
+    sendJsonError(404, "File not found");
+    return;
+  }
+  server.sendHeader("Content-Disposition", "attachment; filename=\"" + fileNameFromPath(path) + "\"");
+  sendNoCacheHeaders();
+  server.streamFile(file, contentTypeForPath(path));
+}
+
+void handleDeleteFile() {
+  String path;
+  if (!server.hasArg("path") || !normalizeLittleFsPath(server.arg("path"), path)) {
+    sendJsonError(400, "Invalid path");
+    return;
+  }
+  if (!eventStore.canDeleteArchivePath(path)) {
+    sendJsonError(409, "Only archived session files and folders can be deleted");
+    return;
+  }
+  if (!LittleFS.exists(path)) {
+    sendJsonError(404, "File or folder not found");
+    return;
+  }
+  if (!eventStore.deleteArchivePath(path)) {
+    sendJsonError(500, "Could not finish deleting the file or folder");
+    return;
+  }
+  sendJson(200, R"({"ok":true})");
 }
 
 void handleGetSessionFile() {
@@ -2154,47 +2235,54 @@ void configureWebServer() {
   server.on("/docs/USER_GUIDE.md", HTTP_GET, handleDocsUserGuide);
 
   // REST API endpoints
-  server.on("/api/status", HTTP_GET, handleStatusApi);
-  server.on("/api/config", HTTP_GET, handleGetConfig);
-  server.on("/api/config/wifi", HTTP_PUT, handlePutConfigWifi);
-  server.on("/api/config/time", HTTP_PUT, handlePutConfigTime);
-  server.on("/api/config/mac", HTTP_PUT, handlePutConfigMac);
-  server.on("/api/config/wheeltrack", HTTP_PUT, handlePutConfigWheelTrack);
-  server.on("/api/riders", HTTP_GET, handleGetRiders);
-  server.on("/api/riders", HTTP_POST, handlePostRiders);
-  server.on("/api/riders", HTTP_DELETE, handleDeleteRiders);
-  server.on("/api/ping", HTTP_POST, handlePostPing);
-  server.on("/api/peer/ping", HTTP_POST, handlePostPeerPing);
-  server.on("/api/peer/test", HTTP_POST, handlePostPeerTest);
-  server.on("/api/peer/sync", HTTP_POST, handlePostPeerSync);
-  server.on("/api/peer/clock", HTTP_POST, handlePostPeerClock);
-  server.on("/api/peer/clock", HTTP_GET, handleGetPeerClock);
+  registerGateApi(server, "/api/status", HTTP_GET, handleStatusApi);
+  registerGateApi(server, "/api/config", HTTP_GET, handleGetConfig);
+  registerGateApi(server, "/api/config/wifi", HTTP_PUT, handlePutConfigWifi);
+  registerGateApi(server, "/api/config/storage", HTTP_GET, handleGetStorageConfig);
+  registerGateApi(server, "/api/config/storage", HTTP_PUT, handlePutStorageConfig);
+  registerGateApi(server, "/api/config/time", HTTP_PUT, handlePutConfigTime);
+  registerGateApi(server, "/api/config/mac", HTTP_PUT, handlePutConfigMac);
+  registerGateApi(server, "/api/riders", HTTP_GET, handleGetRiders);
+  registerGateApi(server, "/api/riders", HTTP_POST, handlePostRiders);
+  registerGateApi(server, "/api/riders", HTTP_DELETE, handleDeleteRiders);
+  registerGateApi(server, "/api/ping", HTTP_POST, handlePostPing);
+  registerGateApi(server, "/api/peer/ping", HTTP_POST, handlePostPeerPing);
+  registerGateApi(server, "/api/peer/test", HTTP_POST, handlePostPeerTest);
+  registerGateApi(server, "/api/peer/sync", HTTP_POST, handlePostPeerSync);
+  registerGateApi(server, "/api/peer/clock", HTTP_POST, handlePostPeerClock);
+  registerGateApi(server, "/api/peer/clock", HTTP_GET, handleGetPeerClock);
 
-  server.on("/api/peer/riders/sync", HTTP_POST, handlePostPeerRidersSync);
-  server.on("/api/reboot", HTTP_POST, handlePostReboot);
-  server.on("/api/factory-reset", HTTP_POST, handlePostFactoryReset);
+  registerGateApi(server, "/api/peer/riders/sync", HTTP_POST, handlePostPeerRidersSync);
+  registerGateApi(server, "/api/reboot", HTTP_POST, handlePostReboot);
+  registerGateApi(server, "/api/factory-reset", HTTP_POST, handlePostFactoryReset);
 
   // Event/storage endpoints
-  server.on("/api/results", HTTP_GET, handleGetResults);
-  server.on("/api/results", HTTP_POST, handlePostResults);
-  server.on("/api/results/stop", HTTP_POST, handlePostResultsStop);
-  server.on("/api/results", HTTP_DELETE, handleDeleteResults);
-  server.on("/api/events", HTTP_GET, handleGetEvents);
-  server.on("/api/runs", HTTP_GET, handleGetRuns);
-  server.on("/api/storage", HTTP_GET, handleGetStorage);
-  server.on("/api/files", HTTP_GET, handleGetFiles);
-  server.on("/api/files/view", HTTP_GET, handleGetFileView);
-  server.on("/api/sessions", HTTP_GET, handleGetSessions);
-  server.on("/api/sessions/file", HTTP_GET, handleGetSessionFile);
-  server.on("/api/storage/prune", HTTP_POST, handlePostPrune);
+  registerGateApi(server, "/api/results", HTTP_GET, handleGetResults);
+  registerGateApi(server, "/api/results", HTTP_POST, handlePostResults);
+  registerGateApi(server, "/api/results/stop", HTTP_POST, handlePostResultsStop);
+  registerGateApi(server, "/api/results", HTTP_DELETE, handleDeleteResults);
+  registerGateApi(server, "/api/events", HTTP_GET, handleGetEvents);
+  registerGateApi(server, "/api/runs", HTTP_GET, handleGetRuns);
+  registerGateApi(server, "/api/storage", HTTP_GET, handleGetStorage);
+  registerGateApi(server, "/api/storage/clock", HTTP_PUT, handlePutStorageClock);
+  registerGateApi(server, "/api/files", HTTP_GET, handleGetFiles);
+  registerGateApi(server, "/api/files", HTTP_DELETE, handleDeleteFile);
+  registerGateApi(server, "/api/files/view", HTTP_GET, handleGetFileView);
+  registerGateApi(server, "/api/files/download", HTTP_GET, handleDownloadFile);
+  registerGateApi(server, "/api/sessions", HTTP_GET, handleGetSessions);
+  registerGateApi(server, "/api/sessions/file", HTTP_GET, handleGetSessionFile);
+  registerGateApi(server, "/api/storage/prune", HTTP_POST, handlePostPrune);
 
   // NFC endpoints
-  server.on("/api/nfc/listen", HTTP_POST, handleNfcStartListen);
-  server.on("/api/nfc/tag", HTTP_GET, handleNfcGetTag);
-  server.on("/api/nfc/diagnostics", HTTP_GET, handleNfcDiagnostics);
-  server.on("/api/i2c/scan", HTTP_GET, handleI2cScan);
+  registerGateApi(server, "/api/nfc/listen", HTTP_POST, handleNfcStartListen);
+  registerGateApi(server, "/api/nfc/tag", HTTP_GET, handleNfcGetTag);
+  registerGateApi(server, "/api/nfc/diagnostics", HTTP_GET, handleNfcDiagnostics);
+  registerGateApi(server, "/api/i2c/scan", HTTP_GET, handleI2cScan);
   
-  server.enableCORS(true);
+  const char* headers[] = {"Host", "Origin", "X-MTB-Proof"};
+  server.collectHeaders(headers, sizeof(headers) / sizeof(headers[0]));
+  firmwareUpdates.registerRoutes(server);
+  server.onNotFound([]() { sendJsonError(404, "Route not found"); });
   server.begin();
 }
 
@@ -2209,7 +2297,7 @@ void handleSerialCommand(const String& rawCommand) {
   }
 
   if (command.equalsIgnoreCase("api config")) {
-    printApiResponse(configJson());
+    printApiResponse(configJson(true));
     return;
   }
 
@@ -2264,21 +2352,56 @@ void handleSerialCommand(const String& rawCommand) {
     return;
   }
 
-  if (command.equalsIgnoreCase("adc")) {
-    GateLog::info("ADC", "Scanning all ADC pins (GPIO 0-4)...");
-    for (int pin = 0; pin <= 4; pin++) {
-      float v = (analogRead(pin) / ADC_MAX) * ADC_VREF;
-      GateLog::info("ADC", "GPIO" + String(pin) + ": " + String(v, 2) + "V (raw=" + String(analogRead(pin)) + ")");
+  if (command.startsWith("ota forget ")) {
+    const String argument = command.substring(11);
+    char* end = nullptr;
+    const unsigned long gate = strtoul(argument.c_str(), &end, 10);
+    const bool forgotten = argument.length() > 0 && end && *end == '\0' &&
+        gate >= 2 && gate <= 12 && activeRunId.isEmpty() && firmwareUpdates.forgetGate(gate);
+    GateLog::info("OTA", forgotten ? "Gate removed from the update roster"
+                                    : "Run ota forget <gate number> on the idle Start Gate");
+    return;
+  }
+
+  if (command.startsWith("ota trust ")) {
+    const bool saved = activeRunId.isEmpty() && firmwareUpdates.trustKey(command.substring(10));
+    GateLog::info("OTA", saved ? "Trusted firmware signing key saved"
+                               : "Could not save the key. Use an idle gate and the package tool's public key.");
+    return;
+  }
+
+  if (command.startsWith("ota pair ")) {
+    const String argument = command.substring(9);
+    char* end = nullptr;
+    const unsigned long gate = strtoul(argument.c_str(), &end, 10);
+    const String profile = argument.length() > 0 && end && *end == '\0' &&
+        gate >= 2 && gate <= 12 && activeRunId.isEmpty() ? firmwareUpdates.pairWifi(gate, config) : "";
+    if (profile.isEmpty()) {
+      GateLog::info("OTA", "Pair from the idle Start Gate with a protected hotspot and a registered peer.");
+    } else {
+      GateLog::info("OTA", "Paste this private command into the peer's USB console.");
+      GateLog::raw("ota join " + profile);
     }
     return;
   }
 
-  if (command.equalsIgnoreCase("calibrate")) {
-    if (cal.state != CalState::Idle) {
-      GateLog::info("CAL", "Calibration already in progress");
-      return;
-    }
-    startCalibration(true);
+  if (command.startsWith("ota join ")) {
+    const bool joined = activeRunId.isEmpty() && firmwareUpdates.joinWifi(command.substring(9), config);
+    if (joined) pendingNetworkRestart = true;
+    GateLog::info("OTA", joined ? "Paired Wi-Fi configured. Connecting to the Start Gate."
+                               : "Pairing profile rejected. Check the gate number and configured Start Gate MAC.");
+    return;
+  }
+
+  if (command.equalsIgnoreCase("ota leave")) {
+    const bool left = activeRunId.isEmpty() && firmwareUpdates.leaveWifi();
+    if (left) pendingNetworkRestart = true;
+    GateLog::info("OTA", left ? "Paired Wi-Fi profile removed." : "Use ota leave on an idle peer gate.");
+    return;
+  }
+
+  if (command.equalsIgnoreCase("sensor")) {
+    GateLog::info("SENSOR", beamBlocked() ? "GPIO4: beam blocked (LOW)" : "GPIO4: beam clear (HIGH)");
     return;
   }
 
@@ -2311,6 +2434,10 @@ void handleSerialCommand(const String& rawCommand) {
 }
 
 void startRunForRider(const String& tagId) {
+  if (firmwareUpdates.blocksTiming()) {
+    GateLog::info("RUN", "Wait until the firmware update finishes or is paused");
+    return;
+  }
   RiderEntry* rider = nullptr;
   for (size_t i = 0; i < riderStore.count(); i++) {
     RiderEntry* e = riderStore.at(i);
@@ -2344,9 +2471,7 @@ void startRunForRider(const String& tagId) {
   run.countdownStartedAtMs = 0;
   run.goAtMs = 0;
   run.startTriggeredAtMs = 0;
-  run.line2TriggeredAtMs = 0;
   run.finishTriggeredAtMs = 0;
-  run.finishWheel2TriggeredAtMs = 0;
 
   if (!queue.enqueue(run)) {
     GateLog::info("RUN", "Queue full");
@@ -2357,7 +2482,6 @@ void startRunForRider(const String& tagId) {
   lastAnnouncedSecond = -1;
   falseStartDetected = false;
   falseStartTriggeredAtMs = 0;
-  sensorAboveCount = 0;
 
   eventStore.logEvent("run_created", run.runId, rider->riderId, millis());
 
@@ -2365,238 +2489,107 @@ void startRunForRider(const String& tagId) {
   sendSyncRequest();
 
   playStartTune();
-  GateLog::info("RUN", "Rider " + rider->displayName + " scanned - starting countdown");
+  GateLog::info("RUN", "Rider " + rider->displayName + " scanned");
+  if (beamBlocked()) GateLog::info("RUN", "Clear the start beam to begin the countdown");
 }
 
 
+void timeOutRun(RunRecord& run, unsigned long now, const char* message) {
+  run.status = RunStatus::TimedOut;
+  GateLog::info("RUN", message);
+  eventStore.logEvent("run_timed_out", run.runId, run.riderId, now);
+  resetActiveRunState();
+  queue.removeTerminal();
+}
 
-void handleStartGateLoop(unsigned long now) {
-  if (activeRunId.length() == 0) {
-    // Force-update baseline during idle — no run active, so any reading is
-    // valid idle data. This lets baseline self-correct after calibration or
-    // sensor drift without being gated by triggerDelta.
-    float idleV = readSensorVoltage(SENSOR_LINE1_PIN);
-    if (idleV > 0.02F && idleV < 3.28F) {
-      updateBaseline(idleV);
-    }
-    sensorAboveCount = 0;
-    return;
-  }
+void handleStartGateLoop(unsigned long now, bool crossed, unsigned long crossedAt) {
+  if (activeRunId.length() == 0) return;
 
   RunRecord* run = queue.find(activeRunId);
   if (!run) { resetActiveRunState(); return; }
 
-  // Queued → start countdown
   if (run->status == RunStatus::Queued) {
+    if (beamBlocked()) {
+      if (now - run->queuedAtMs >= START_WAIT_MS)
+        timeOutRun(*run, now, "Start timed out: clear the start beam and scan again");
+      return;
+    }
     queue.updateStatus(run->runId, RunStatus::Countdown, now);
-    freezeBaseline();
     lastAnnouncedSecond = config.countdownSeconds;
     eventStore.logEvent("countdown_started", run->runId, run->riderId, now);
     GateLog::info("RUN", "Countdown: " + String(config.countdownSeconds));
     return;
   }
 
-  // Countdown → tick each second, check for false start
   if (run->status == RunStatus::Countdown) {
-    unsigned long elapsed = now - run->countdownStartedAtMs;
-    int secondsLeft = config.countdownSeconds - (int)(elapsed / 1000);
+    const unsigned long elapsed = now - run->countdownStartedAtMs;
+    const bool newFalseStart = !falseStartDetected && crossed &&
+      static_cast<long>(crossedAt - run->countdownStartedAtMs) >= 0;
+    if (newFalseStart) {
+      falseStartDetected = true;
+      falseStartTriggeredAtMs = crossedAt;
+    }
 
-    if (secondsLeft >= 0 && secondsLeft != lastAnnouncedSecond) {
+    if (elapsed >= static_cast<unsigned long>(config.countdownSeconds) * 1000UL) {
+      const unsigned long goAtMs = buzzerTone(2000, 2000);
+      queue.updateStatus(run->runId, RunStatus::AwaitingStart, goAtMs);
+      if (falseStartDetected)
+        queue.updateStatus(run->runId, RunStatus::OnCourse, falseStartTriggeredAtMs);
+      if (newFalseStart)
+        eventStore.logEvent("false_start", run->runId, run->riderId, crossedAt);
+      eventStore.logEvent("go", run->runId, run->riderId, goAtMs);
+      GateLog::info("RUN", falseStartDetected ? "GO! FALSE START - 5s penalty" : "GO!");
+      return;
+    }
+
+    if (newFalseStart) {
+      eventStore.logEvent("false_start", run->runId, run->riderId, crossedAt);
+      GateLog::info("RUN", "FALSE START! Beam interrupted - 5s penalty");
+    }
+    const int secondsLeft = config.countdownSeconds - static_cast<int>(elapsed / 1000);
+    if (secondsLeft != lastAnnouncedSecond) {
       lastAnnouncedSecond = secondsLeft;
-      if (secondsLeft > 0) {
-        GateLog::info("RUN", "Countdown: " + String(secondsLeft));
-      }
+      GateLog::info("RUN", "Countdown: " + String(secondsLeft));
       switch (secondsLeft) {
         case 10: buzzerTone(800, 500); break;
         case 5: case 4: case 3: case 2: case 1: buzzerTone(1000, 200); break;
       }
-      // Diagnostic: log sensor state each countdown second
-      float cdV = readSensorVoltage(SENSOR_LINE1_PIN);
-      float cdBl = getBaseline();
-      GateLog::info("SENSOR", "v=" + String(cdV, 2) + "V bl=" + String(cdBl, 2) +
-        "V thr=" + String(cdBl + triggerDelta, 2) + "V above=" + String(sensorAboveCount));
-    }
-
-    // Check false start throughout entire countdown
-    if (!falseStartDetected && sensorTriggered(SENSOR_LINE1_PIN)) {
-      falseStartDetected = true;
-      falseStartTriggeredAtMs = now;
-      eventStore.logEvent("false_start", run->runId, run->riderId, now);
-      float fsV = readSensorVoltage(SENSOR_LINE1_PIN);
-      float fsBl = getBaseline();
-      GateLog::info("RUN", "FALSE START! v=" + String(fsV, 2) + "V bl=" + String(fsBl, 2) +
-        "V delta=" + String(triggerDelta, 2) + "V - 5s penalty");
-    }
-
-    // Countdown complete
-    if (elapsed >= (unsigned long)config.countdownSeconds * 1000UL) {
-      eventStore.logEvent("go", run->runId, run->riderId, now);
-      if (falseStartDetected) {
-        // Rider already crossed the line — go straight to OnCourse
-        queue.updateStatus(run->runId, RunStatus::AwaitingStart, now);
-        queue.updateStatus(run->runId, RunStatus::OnCourse, now);
-        if (falseStartTriggeredAtMs > 0) {
-          run->startTriggeredAtMs = falseStartTriggeredAtMs;
-        }
-        GateLog::info("RUN", "GO! FALSE START - Reaction: 5.00s (penalty)");
-        GateLog::info("RUN", "On course - waiting for finish gate...");
-        buzzerTone(2000, 2000);
-        unfreezeBaseline();
-      } else {
-        queue.updateStatus(run->runId, RunStatus::AwaitingStart, now);
-        sensorAboveCount = 0;  // reset debounce — don't carry countdown noise into trigger
-        GateLog::info("RUN", "GO!");
-        buzzerTone(2000, 2000);
-      }
     }
     return;
   }
 
-  // AwaitingStart → wait for sensor trigger
   if (run->status == RunStatus::AwaitingStart) {
-    // Diagnostic: log sensor state every 500ms while waiting for trigger
-    static unsigned long lastAwaitDiagAt = 0;
-    if (now - lastAwaitDiagAt >= 500) {
-      lastAwaitDiagAt = now;
-      float awV = readSensorVoltage(SENSOR_LINE1_PIN);
-      float awBl = getBaseline();
-      GateLog::info("SENSOR", "await: v=" + String(awV, 2) + "V bl=" + String(awBl, 2) +
-        "V thr=" + String(awBl + triggerDelta, 2) + "V above=" + String(sensorAboveCount));
-    }
-    if (sensorTriggered(SENSOR_LINE1_PIN)) {
-      queue.updateStatus(run->runId, RunStatus::OnCourse, now);
-      eventStore.logEvent("start_triggered", run->runId, run->riderId, now);
-      unsigned long reactionMs = run->startTriggeredAtMs - run->goAtMs;
-      float tV = readSensorVoltage(SENSOR_LINE1_PIN);
-      float tBl = getBaseline();
-      GateLog::info("RUN", "TRIGGERED v=" + String(tV, 2) + "V bl=" + String(tBl, 2) +
-        "V delta=" + String(triggerDelta, 2) + "V - Reaction: " + String(reactionMs / 1000.0F, 3) + "s");
-      GateLog::info("RUN", "On course - waiting for finish gate...");
-      sensorAboveCount = 0;  // re-arm debounce for second wheel
-      if (!config.dualTriggerEnabled) {
-        unfreezeBaseline();  // existing single-trigger behaviour
-      }
-      // else: keep baseline frozen; OnCourse second-wheel check handles unfreeze
+    if (crossed && crossedAt - run->goAtMs <= START_WAIT_MS) {
+      queue.updateStatus(run->runId, RunStatus::OnCourse, crossedAt);
+      eventStore.logEvent("start_triggered", run->runId, run->riderId, crossedAt);
+      const unsigned long reactionMs = crossedAt - run->goAtMs;
+      GateLog::info("RUN", "Beam interrupted - Reaction: " + String(reactionMs / 1000.0F, 3) + "s");
+    } else if (now - run->goAtMs >= START_WAIT_MS) {
+      timeOutRun(*run, now, "Start timed out: no beam break after GO");
     }
     return;
   }
 
-  // OnCourse → waiting for finish gate (handled by onFinishReceived callback)
-  // If dual-trigger enabled, also watch for second (rear) wheel at start sensor.
-  // Timeout after 5 minutes to prevent stuck runs when finish gate loses state.
-  if (run->status == RunStatus::OnCourse) {
-    if (config.dualTriggerEnabled && run->line2TriggeredAtMs == 0 &&
-        run->startTriggeredAtMs > 0) {
-      unsigned long sinceFirst = now - run->startTriggeredAtMs;
-      if (sinceFirst <= config.wheelTrackTimeoutMs) {
-        if (sensorTriggered(SENSOR_LINE1_PIN)) {
-          queue.stampLine2(run->runId, now);
-          eventStore.logEvent("line2_triggered", run->runId, run->riderId, now);
-          sensorAboveCount = 0;
-          unfreezeBaseline();
-          GateLog::info("WHEEL", "Start rear wheel: crossing=" +
-            String(sinceFirst / 1000.0F, 3) + "s");
-        }
-      } else if (baselineFrozen) {
-        unfreezeBaseline();  // timeout — wheel lift, continue single-trigger
-        GateLog::info("WHEEL", "Start wheel lift — no rear trigger after " +
-          String(config.wheelTrackTimeoutMs) + "ms");
-      }
-    }
-
-    constexpr unsigned long ONCOURSE_TIMEOUT_MS = 5UL * 60UL * 1000UL;
-    if (run->startTriggeredAtMs > 0 && (now - run->startTriggeredAtMs) > ONCOURSE_TIMEOUT_MS) {
-      GateLog::info("RUN", "OnCourse timeout after 5 min - no finish received for " + run->runId);
-      run->status = RunStatus::TimedOut;
-      eventStore.logEvent("run_timed_out", run->runId, run->riderId, now);
-      resetActiveRunState();
-      queue.removeTerminal();
-    }
-    return;
-  }
-
-  // FinishedAwaitingWheel2 → wait for rear-wheel ESP-Now from finish gate
-  if (run->status == RunStatus::FinishedAwaitingWheel2) {
-    if (now >= finishWheel2DeadlineMs) {
-      GateLog::info("WHEEL", "Finish wheel lift — no rear trigger received");
-      run->status = RunStatus::Finished;
-      eventStore.logRunSummary(*run, falseStartDetected, config.officialTrigger);
-      eventStore.logEvent("run_completed", run->runId, run->riderId, now);
-      falseStartDetected = false;
-      falseStartTriggeredAtMs = 0;
-    }
-    return;  // removeTerminal handled by the Finished block on next iteration
-  }
-
-  // Finished → clear active run and clean up queue
-  if (run->status == RunStatus::Finished) {
-    resetActiveRunState();
+  if (run->status == RunStatus::OnCourse && now - run->startTriggeredAtMs > COURSE_TIMEOUT_MS) {
+    timeOutRun(*run, now, "Course timed out: no finish reported");
+  } else if (run->status == RunStatus::Finished || run->status == RunStatus::Cancelled) {
+    resetActiveRunState(run->status != RunStatus::Finished);
     queue.removeTerminal();
-    return;
-  }
-
-  // Cancelled → clean up
-  if (run->status == RunStatus::Cancelled) {
-    resetActiveRunState();
-    queue.removeTerminal();
-    return;
   }
 }
 
-bool finishTriggered = false;
-unsigned long finishCooldownUntil = 0;
-constexpr unsigned long FINISH_COOLDOWN_MS = 5000;  // 5s lockout after trigger
+bool hasFinishCrossing = false;
+unsigned long lastFinishCrossingMs;
+constexpr unsigned long FINISH_COOLDOWN_MS = 5000;
 
-void handleFinishGateLoop() {
-  // Skip sensor checks during calibration to avoid false triggers
-  if (cal.state != CalState::Idle && cal.state != CalState::Done) return;
-
-  if (finishTriggered) {
-    // Dual-trigger: wait for the second (rear) wheel before entering cooldown
-    if (finishWheel2Pending) {
-      if (sensorTriggered(SENSOR_LINE1_PIN)) {
-        unsigned long crossingMs = millis() - finishFirstTriggerMs;
-        GateLog::info("WHEEL", "Finish rear wheel: crossing=" + String(crossingMs / 1000.0F, 3) + "s");
-        sendEspNowMsg(EspNowMsgType::FinishWheel2, peerMacBytes, millis(), 0, 2);
-        finishWheel2Pending = false;
-        sensorAboveCount = 0;
-        finishCooldownUntil = millis() + FINISH_COOLDOWN_MS;
-        freezeBaseline();
-      } else if (millis() >= finishWheel2DeadlineMs) {
-        GateLog::info("WHEEL", "Finish wheel lift — no rear trigger");
-        finishWheel2Pending = false;
-        finishCooldownUntil = millis() + FINISH_COOLDOWN_MS;
-        freezeBaseline();
-      }
-      return;
-    }
-
-    if (millis() > finishCooldownUntil) {
-      finishTriggered = false;
-      sensorAboveCount = 0;
-      unfreezeBaseline();
-      GateLog::info("FINISH", "Ready for next trigger");
-    }
-    return;  // Skip ALL sensor reads during cooldown
-  }
-
-  if (sensorTriggered(SENSOR_LINE1_PIN)) {
-    GateLog::info("FINISH", "Sensor triggered - sending to start gate");
-    buzzerTone(1500, 500);
-    sendEspNowFinishTrigger();
-    eventStore.logEvent("finish_sensor", "", "", millis(), clockOffsetMs);
-    finishTriggered = true;
-    finishFirstTriggerMs = millis();
-    sensorAboveCount = 0;
-    if (config.dualTriggerEnabled) {
-      finishWheel2Pending = true;
-      finishWheel2DeadlineMs = finishFirstTriggerMs + config.wheelTrackTimeoutMs;
-      // Don't freeze baseline or enter cooldown yet — wait for rear wheel
-    } else {
-      finishCooldownUntil = finishFirstTriggerMs + FINISH_COOLDOWN_MS;
-      freezeBaseline();
-    }
-  }
+void handleFinishCrossing(unsigned long crossedAt) {
+  if (hasFinishCrossing && crossedAt - lastFinishCrossingMs < FINISH_COOLDOWN_MS) return;
+  hasFinishCrossing = true;
+  lastFinishCrossingMs = crossedAt;
+  if (config.role == GateRole::Finish) queueFinishReport(crossedAt);
+  buzzerTone(1500, 500);
+  eventStore.logEvent("finish_sensor", "", "", crossedAt, clockOffsetMs);
+  GateLog::info("FINISH", "Beam interrupted");
 }
 
 void setup() {
@@ -2609,24 +2602,31 @@ void setup() {
   GateLog::raw("========================================");
 
   config = configStore.load();
+  bootId = esp_random();
+  if (bootId == 0) bootId = 1;
+  finishInbox = xQueueCreateStatic(FINISH_INBOX_CAPACITY, sizeof(FinishPacket),
+                                   finishInboxStorage, &finishInboxState);
+  riderInbox = xQueueCreateStatic(RIDER_INBOX_CAPACITY, sizeof(RiderSyncPacket),
+                                 riderInboxData, &riderInboxState);
+  storagePolicyQueue = xQueueCreateStatic(1, sizeof(StoragePolicyPacket),
+                                         storagePolicyQueueData, &storagePolicyQueueState);
   GateLog::setHost(config.deviceId);
+  if (config.role == GateRole::Finish) loadFinishOutbox();
+
+  firmwareUpdates.begin(config);
+  esp_ota_img_states_t imageState;
+  const bool pendingVerification =
+    esp_ota_get_state_partition(esp_ota_get_running_partition(), &imageState) == ESP_OK &&
+    imageState == ESP_OTA_IMG_PENDING_VERIFY;
 
   riderStore.loadAll();
-  eventStore.begin(config.deviceId, config.gateNumber, gateRoleName(config.role));
+  const bool storageReady = eventStore.begin(config.deviceId, config.gateNumber,
+                                             gateRoleName(config.role), !pendingVerification);
   eventStore.exportRiders(riderStore);
-  applySensorThresholds();
-  triggerDelta = config.triggerDelta;
-  pinMode(SENSOR_LINE1_PIN, INPUT);
+  pinMode(BEAM_PIN, INPUT_PULLUP);
   ledcSetup(BUZZER_LEDC_CHAN, 1000, 8);
   ledcAttachPin(BUZZER_PIN, BUZZER_LEDC_CHAN);
   ledcWrite(BUZZER_LEDC_CHAN, 0);
-  // Seed baseline with initial readings
-  for (int i = 0; i < BASELINE_SAMPLES; i++) {
-    baselineBuffer[i] = readSensorVoltage(SENSOR_LINE1_PIN);
-    delay(5);
-  }
-  baselineFilled = true;
-  GateLog::info("SENSOR", "GPIO" + String(SENSOR_LINE1_PIN) + " baseline=" + String(getBaseline(), 2) + "V delta=" + String(triggerDelta, 2) + "V");
   startWifi();
   initEspNow();
   configureWebServer();
@@ -2639,50 +2639,12 @@ void setup() {
   printWifiStatus();
   printHelp();
 
-  // Auto-calibrate idle noise on boot (no press required).
-  // Samples sensor for ~2 seconds to establish noise floor, then sets
-  // triggerDelta to 3× noise range. A full calibration with press can
-  // refine this later.
-  GateLog::info("CAL", "Boot auto-calibration: sampling idle noise...");
-  Serial.flush();
-  float bootIdleMin = 9.0F, bootIdleMax = 0.0F, bootIdleSum = 0.0F;
-  int bootSamples = 0;
-  unsigned long bootCalStart = millis();
-  while (millis() - bootCalStart < 2000) {
-    float v = readSensorVoltage(SENSOR_LINE1_PIN);
-    if (v > 0.02F && v < 3.28F) {
-      if (v < bootIdleMin) bootIdleMin = v;
-      if (v > bootIdleMax) bootIdleMax = v;
-      bootIdleSum += v;
-      bootSamples++;
-    }
-    delay(2);
-  }
-  if (bootSamples > 0) {
-    float bootIdleAvg = bootIdleSum / bootSamples;
-    float noiseRange = bootIdleMax - bootIdleMin;
-    // Set delta to 3× noise range, with reasonable floor/ceiling
-    float bootDelta = noiseRange * 3.0F;
-    if (bootDelta < 0.10F) bootDelta = 0.10F;
-    if (bootDelta > 1.5F) bootDelta = 1.5F;
-    // Only apply if no prior calibration or if it improves on default
-    if (config.triggerDelta <= 0.0F || config.triggerDelta >= 1.5F) {
-      triggerDelta = bootDelta;
-      config.triggerDelta = bootDelta;
-      config = configStore.save(config);
-      GateLog::info("CAL", "Boot delta set to " + String(bootDelta, 2) + "V (noise=" + String(noiseRange, 2) + "V)");
-    } else {
-      GateLog::info("CAL", "Boot noise=" + String(noiseRange, 2) + "V, keeping saved delta=" + String(config.triggerDelta, 2) + "V");
-    }
-    // Seed baseline from boot idle average
-    for (int i = 0; i < BASELINE_SAMPLES; i++) {
-      baselineBuffer[i] = bootIdleAvg;
-    }
-    baselineFilled = true;
-    sensorAboveCount = 0;
-    GateLog::info("CAL", "Baseline=" + String(bootIdleAvg, 2) + "V thr=" + String(bootIdleAvg + triggerDelta, 2) + "V");
-    Serial.flush();
-  }
+  beamEvents = xQueueCreateStatic(BEAM_EVENT_CAPACITY, sizeof(unsigned long), beamQueueStorage, &beamQueueState);
+  beamClearedAtUs = micros();
+  attachInterrupt(digitalPinToInterrupt(BEAM_PIN), captureBeamEdge, CHANGE);
+  firmwareUpdates.confirmBoot(storageReady && apIp != IPAddress(0, 0, 0, 0) && beamEvents != nullptr &&
+                              finishInbox != nullptr && riderInbox != nullptr && storagePolicyQueue != nullptr);
+  GateLog::info("SENSOR", beamBlocked() ? "GPIO4: beam blocked (LOW)" : "GPIO4: beam clear (HIGH)");
 }
 
 void loop() {
@@ -2693,21 +2655,17 @@ void loop() {
       GateLog::info("NFC", "Reader initialized successfully");
     } else {
       GateLog::info("NFC", "Reader not detected - releasing I2C bus");
-      Wire.end();  // Free I2C hardware — it corrupts ADC reads even when idle
+      Wire.end();
     }
   }
 
-  // Skip NFC I2C during calibration AND active runs — I2C transactions on
-  // ESP32-C3 corrupt ADC reads (causes 0-3.3V oscillation on sensor pin).
-  // Re-scan cancellation is unavailable during runs; use web UI cancel instead.
-  bool nfcSafe = (cal.state == CalState::Idle || cal.state == CalState::Done)
-                 && activeRunId.length() == 0;
-  if (nfcSafe) {
+  // NFC listens while idle so rider reads and run timing stay independent.
+  if (config.role == GateRole::Start && activeRunId.length() == 0) {
     nfcReader.poll();
 
     // Continuously scan NFC on the start gate. A tag is accepted only when it
     // newly appears so holding it in place does not start and immediately cancel.
-    if (config.role == GateRole::Start && nfcReader.isInitialized()) {
+    if (nfcReader.isInitialized()) {
       String tagId;
       if (nfcReader.readTag(tagId)) {
         const bool newPresentation = !nfcTagPresent || observedNfcTag != tagId;
@@ -2725,17 +2683,16 @@ void loop() {
     }
 
     // Also check API-triggered listen window (for registration flow)
-    if (config.role == GateRole::Start) {
-      String tagId;
-      if (nfcReader.getScannedTag(tagId)) {
-        lastScannedNfcTag = tagId;
-      }
+    String registeredTag;
+    if (nfcReader.getScannedTag(registeredTag)) {
+      lastScannedNfcTag = registeredTag;
     }
   }
 
   if (GateLog::available()) {
     handleSerialCommand(GateLog::readLine());
   }
+  firmwareUpdates.tick(config.role == GateRole::Start, activeRunId.length() > 0, config);
   server.handleClient();
 
   if (buzzerStopAtMs > 0 && millis() >= buzzerStopAtMs) {
@@ -2755,41 +2712,26 @@ void loop() {
     restartNetworking();
   }
 
-  if (pendingCalibration) {
-    pendingCalibration = false;
-    startCalibration(false);
-  }
-
-
-
-  updateCalibration();
-
   const unsigned long now = millis();
-  // Poll at 100ms during active run or on finish gate for responsive sensor detection
-  const bool fastPoll = (config.role == GateRole::Start && activeRunId.length() > 0) ||
-                         config.role != GateRole::Start;
-  const unsigned long intervalMs = fastPoll ? 100 : 1000;
-  if (now - lastLogAt < intervalMs) {
-    return;
-  }
-
-  lastLogAt = now;
-
   // Start gate: broadcast ping every 10s for auto-discovery
   if (config.role == GateRole::Start && now - lastPingAt >= PING_INTERVAL_MS) {
     lastPingAt = now;
     sendPing();  // broadcast to FF:FF:FF:FF:FF:FF
-    // Also send directed ping to known peer; retry up to 2× if temporarily busy
-    if (espNowReady) {
-      sendEspNowMsg(EspNowMsgType::Ping, peerMacBytes, millis(), (unsigned long)config.wifiChannel, 2);
-    }
+    // Refresh the finish clock and recover queued events after the link returns.
+    sendSyncRequest();
     // Riders are broadcast on add/delete/config change — no periodic sync needed
   }
 
+  processFinishInbox();
+  if (config.role != GateRole::Start && !firmwareUpdates.blocksTiming()) processRiderSyncInbox();
+  const unsigned long timingNow = millis();
+  unsigned long crossedAt = 0;
+  const bool crossed = xQueueReceive(beamEvents, &crossedAt, 0) == pdTRUE;
   if (config.role == GateRole::Start) {
-    handleStartGateLoop(now);
-    return;
+    handleStartGateLoop(timingNow, crossed, crossedAt);
+  } else {
+    if (crossed && !firmwareUpdates.blocksTiming()) handleFinishCrossing(crossedAt);
+    if (config.role == GateRole::Finish) sendPendingFinish(timingNow);
   }
-
-  handleFinishGateLoop();
+  if (!firmwareUpdates.blocksTiming()) maintainStorage(timingNow);
 }

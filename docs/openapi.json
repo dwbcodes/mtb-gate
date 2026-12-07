@@ -3,7 +3,7 @@
   "info": {
     "title": "MTB Gate REST API",
     "version": "2.0.0",
-    "description": "REST API served by every MTB Gate device for configuration, status,\nrider management, runs/results, calibration, peer (ESP-Now) tools,\nand on-device storage. All endpoints return JSON. No authentication\n(closed network). The AP SSID always equals the device ID\n(Gate-<#>-<mac>); the AP IP is 192.168.4.<gateNumber>.\n"
+    "description": "REST API served by every MTB Gate device for configuration, status,\nrider management, runs/results, peer (ESP-Now) tools,\nand on-device storage. All endpoints return JSON. No authentication\n(closed network). The AP SSID always equals the device ID\n(Gate-<#>-<mac>); the AP IP is 192.168.4.<gateNumber>.\n"
   },
   "servers": [
     {
@@ -123,13 +123,83 @@
         "x-serial-command": "api config/mac <json>"
       }
     },
+    "/config/storage": {
+      "get": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Read the archive retention setting and clock status",
+        "operationId": "getStorageConfig",
+        "responses": {
+          "200": {
+            "description": "Storage configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageConfig"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Set archive retention for all gates from the Start Gate",
+        "operationId": "putStorageConfig",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "retentionDays"
+                ],
+                "properties": {
+                  "retentionDays": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 3650,
+                    "description": "0 disables age-based cleanup"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved storage configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageConfig"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "500": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
     "/config/time": {
       "put": {
         "tags": [
           "Configuration"
         ],
-        "summary": "Update sensor trigger calibration",
-        "description": "Sets the active baseline-relative trigger delta. A trigger fires when\nthe sensor reading deviates from the rolling baseline by more than\ntriggerDelta volts in either direction. Legacy absolute threshold\nfields are accepted and stored but are not the active trigger path.\n",
+        "summary": "Update countdown and legacy timing fields",
+        "description": "Sets the start countdown. Legacy pressure sensor fields are accepted\nand stored for backup compatibility. The optical beam uses a digital input.\n",
         "operationId": "putConfigTime",
         "requestBody": {
           "required": true,
@@ -550,6 +620,306 @@
         }
       }
     },
+    "/firmware/status": {
+      "get": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Report the running build and the fleet update status",
+        "operationId": "getFirmwareStatus",
+        "responses": {
+          "200": {
+            "description": "Firmware readiness, current build, target build, and registered gate states",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "version": {
+                      "type": "string",
+                      "description": "Prefix of the running application ELF SHA-256"
+                    },
+                    "targetVersion": {
+                      "type": "string"
+                    },
+                    "proposedVersion": {
+                      "type": "string",
+                      "description": "Build pending installation or verified for rollout by the Start Gate"
+                    },
+                    "installing": {
+                      "type": "boolean",
+                      "description": "Start Gate installation is pending boot verification"
+                    },
+                    "fleetProgress": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 100,
+                      "description": "Overall progress for an active peer rollout"
+                    },
+                    "transferProtocol": {
+                      "type": "string",
+                      "enum": [
+                        "wifi",
+                        "esp-now"
+                      ]
+                    },
+                    "savedVersion": {
+                      "type": "string",
+                      "description": "Running Start Gate build with saved signed metadata"
+                    },
+                    "canDeploySaved": {
+                      "type": "boolean"
+                    },
+                    "supported": {
+                      "type": "boolean"
+                    },
+                    "trusted": {
+                      "type": "boolean"
+                    },
+                    "active": {
+                      "type": "boolean"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "gates": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "gate": {
+                            "type": "integer"
+                          },
+                          "version": {
+                            "type": "string"
+                          },
+                          "proposedVersion": {
+                            "type": "string",
+                            "description": "Verified Start Gate build available for this peer"
+                          },
+                          "online": {
+                            "type": "boolean"
+                          },
+                          "wifiPaired": {
+                            "type": "boolean",
+                            "description": "The Start Gate has provisioned a Wi-Fi credential for this peer"
+                          },
+                          "wifiIp": {
+                            "type": "string",
+                            "format": "ipv4",
+                            "description": "The paired peer\u2019s address on the Start Gate hotspot"
+                          },
+                          "state": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/firmware/update": {
+      "post": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Install a signed package on the Start Gate and retain it for distribution",
+        "operationId": "postFirmwareUpdate",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "package"
+                ],
+                "properties": {
+                  "package": {
+                    "type": "string",
+                    "format": "binary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Exact image already running and signed metadata saved"
+          },
+          "202": {
+            "description": "Package verified and queued to boot on the Start Gate"
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "409": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/firmware/deploy": {
+      "post": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Verify and distribute the running Start Gate image to registered gates",
+        "operationId": "postFirmwareDeploy",
+        "responses": {
+          "202": {
+            "description": "Matching saved firmware queued for distribution"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "409": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/firmware/retry": {
+      "post": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Resume distribution from the verified running Start Gate image",
+        "operationId": "postFirmwareRetry",
+        "responses": {
+          "200": {
+            "description": "Update resumed"
+          },
+          "409": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/firmware/pause": {
+      "post": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Pause a fleet update",
+        "operationId": "postFirmwarePause",
+        "responses": {
+          "200": {
+            "description": "Update paused"
+          },
+          "409": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/firmware/wifi/challenge": {
+      "get": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Issue a short-lived challenge for the assigned Wi-Fi gate",
+        "operationId": "getWifiFirmwareChallenge",
+        "parameters": [
+          {
+            "name": "job",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "gate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One-time hexadecimal nonce",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string",
+                  "minLength": 32,
+                  "maxLength": 32
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/firmware/wifi/package": {
+      "get": {
+        "tags": [
+          "Configuration"
+        ],
+        "summary": "Stream the verified running image to the authenticated Wi-Fi gate",
+        "operationId": "getWifiFirmwarePackage",
+        "parameters": [
+          {
+            "name": "job",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "gate",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "X-MTB-Proof",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64
+            },
+            "description": "Hexadecimal HMAC-SHA256 over mtb-ota-wifi-download-v1:<job>:<gate>:<nonce>"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Signed firmware package",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
     "/storage": {
       "get": {
         "tags": [
@@ -563,6 +933,53 @@
           }
         },
         "x-serial-command": "api storage"
+      }
+    },
+    "/storage/clock": {
+      "put": {
+        "tags": [
+          "Storage"
+        ],
+        "summary": "Set the gate clock if it is unset",
+        "operationId": "putStorageClock",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "unixTime"
+                ],
+                "properties": {
+                  "unixTime": {
+                    "type": "integer",
+                    "minimum": 1704067200,
+                    "description": "UTC Unix time in seconds"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Current storage configuration and clock status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageConfig"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
       }
     },
     "/storage/prune": {
@@ -656,10 +1073,82 @@
         ],
         "responses": {
           "200": {
-            "description": "Directory listing"
+            "description": "Directory listing with deletion eligibility and file dates when available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileListing"
+                }
+              }
+            }
           },
           "404": {
             "description": "Path not found"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Storage"
+        ],
+        "summary": "Delete an archived session file or folder",
+        "description": "Session folder deletion also removes its run results. The current session and rider roster are protected.",
+        "operationId": "deleteArchivedFile",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SuccessResponse"
+          },
+          "400": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "403": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "409": {
+            "$ref": "#/components/responses/ErrorResponse"
+          },
+          "500": {
+            "$ref": "#/components/responses/ErrorResponse"
+          }
+        }
+      }
+    },
+    "/files/download": {
+      "get": {
+        "tags": [
+          "Storage"
+        ],
+        "summary": "Download the complete file as an attachment",
+        "operationId": "downloadFile",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Complete file contents"
+          },
+          "404": {
+            "$ref": "#/components/responses/ErrorResponse"
           }
         }
       }
@@ -805,6 +1294,26 @@
             "type": "string",
             "example": "Gate Start"
           },
+          "gateNumber": {
+            "type": "integer",
+            "example": 1
+          },
+          "gateConsoles": {
+            "type": "array",
+            "description": "Current and registered gate consoles known to this gate",
+            "items": {
+              "type": "object",
+              "properties": {
+                "gate": {
+                  "type": "integer"
+                },
+                "address": {
+                  "type": "string",
+                  "format": "ipv4"
+                }
+              }
+            }
+          },
           "role": {
             "type": "string",
             "enum": [
@@ -830,7 +1339,7 @@
           "apIp": {
             "type": "string",
             "example": "192.168.4.1",
-            "description": "192.168.4.<gateNumber>"
+            "description": "Standalone access point address. Paired peers use 192.168.5.<gateNumber>."
           },
           "staSsid": {
             "type": "string",
@@ -859,7 +1368,7 @@
             "type": "number",
             "format": "float",
             "example": 0.3,
-            "description": "Active trigger delta (volts from rolling baseline)"
+            "description": "Legacy pressure sensor setting retained for backup compatibility"
           },
           "espNow": {
             "type": "object",
@@ -932,11 +1441,6 @@
                 "nullable": true,
                 "description": "GO -> line1"
               },
-              "launchMs": {
-                "type": "integer",
-                "nullable": true,
-                "description": "line1 -> line2"
-              },
               "courseMs": {
                 "type": "integer",
                 "nullable": true,
@@ -969,10 +1473,6 @@
             "type": "integer",
             "nullable": true
           },
-          "launchMs": {
-            "type": "integer",
-            "nullable": true
-          },
           "courseMs": {
             "type": "integer",
             "nullable": true
@@ -985,9 +1485,94 @@
           }
         }
       },
+      "StorageConfig": {
+        "type": "object",
+        "required": [
+          "retentionDays",
+          "clockReady",
+          "managedByStart",
+          "retentionSynced"
+        ],
+        "properties": {
+          "retentionDays": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3650
+          },
+          "clockReady": {
+            "type": "boolean"
+          },
+          "managedByStart": {
+            "type": "boolean",
+            "description": "Editing is available on the Start Gate"
+          },
+          "retentionSynced": {
+            "type": "boolean",
+            "description": "The gate has the policy from the Start Gate for this boot"
+          }
+        }
+      },
+      "FileListing": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "totalBytes": {
+            "type": "integer"
+          },
+          "usedBytes": {
+            "type": "integer"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "path",
+                "type",
+                "size",
+                "deletable"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "file",
+                    "dir"
+                  ]
+                },
+                "size": {
+                  "type": "integer"
+                },
+                "deletable": {
+                  "type": "boolean"
+                },
+                "modifiedAt": {
+                  "type": "integer",
+                  "description": "Most recent modification as Unix time in seconds"
+                }
+              }
+            }
+          }
+        }
+      },
       "DeviceConfig": {
         "type": "object",
         "properties": {
+          "retentionDays": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3650,
+            "description": "0 disables age-based archive cleanup"
+          },
           "deviceId": {
             "type": "string",
             "example": "Gate-Start-a1b2c3d4e5f6",
@@ -1049,7 +1634,7 @@
             "example": 0.3,
             "minimum": 0.01,
             "maximum": 2.0,
-            "description": "Active trigger delta in volts from the rolling baseline"
+            "description": "Legacy pressure sensor setting retained for backup compatibility"
           },
           "wifiChannel": {
             "type": "integer",
@@ -1106,12 +1691,18 @@
       "TimeConfig": {
         "type": "object",
         "properties": {
+          "countdownSeconds": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 30,
+            "description": "Start countdown in seconds"
+          },
           "triggerDelta": {
             "type": "number",
             "format": "float",
             "minimum": 0.01,
             "maximum": 2.0,
-            "description": "Active trigger delta in volts from the rolling baseline"
+            "description": "Legacy pressure sensor setting retained for backup compatibility"
           },
           "startThreshold": {
             "type": "number",

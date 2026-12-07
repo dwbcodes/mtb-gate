@@ -46,15 +46,6 @@ bool RunQueue::updateStatus(const String& runId, RunStatus status, unsigned long
   return true;
 }
 
-bool RunQueue::stampLine2(const String& runId, unsigned long ms) {
-  RunRecord* run = find(runId);
-  if (!run || run->line2TriggeredAtMs != 0) {
-    return false;
-  }
-  run->line2TriggeredAtMs = ms;
-  return true;
-}
-
 bool RunQueue::remove(const String& runId) {
   for (size_t i = 0; i < count_; i++) {
     if (runs_[i].runId == runId) {

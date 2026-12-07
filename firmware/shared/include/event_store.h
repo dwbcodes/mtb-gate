@@ -15,14 +15,13 @@ class RiderStore;  // forward declaration
 // of small gaps. Old sessions are pruned when the FS passes 80% full.
 class EventStore {
 public:
-  bool begin(const String& deviceId, uint8_t gateNumber, const String& role);
+  bool begin(const String& deviceId, uint8_t gateNumber, const String& role, bool formatIfMissing = true);
 
   // Event logging
   void logEvent(const String& type, const String& runId = "",
                 const String& riderId = "", unsigned long localMs = 0,
                 long clockOffsetMs = 0);
-  void logRunSummary(const RunRecord& run, bool hadFalseStart,
-                     const String& officialTrigger = "first");
+  bool logRunSummary(const RunRecord& run, bool hadFalseStart);
   void exportRiders(RiderStore& store);
 
   // API helpers — return JSON strings
@@ -38,6 +37,11 @@ public:
 
   // Storage management
   void pruneOldSessions(size_t keepCount = 5);
+  bool pruneExpiredSessions(uint32_t now, uint16_t days);
+  void restartExpirationScan() { expirationCursor_ = ""; }
+  void dateCurrentSession(uint32_t now);
+  bool canDeleteArchivePath(const String& path) const;
+  bool deleteArchivePath(const String& path);
 
   uint16_t sessionNum() const { return sessionNum_; }
 
@@ -49,16 +53,20 @@ private:
   uint32_t seqAtLastPersist_;
   String sessionDir_;
   bool mounted_ = false;
+  bool currentSessionDated_ = false;
+  String expirationCursor_;
+  String cachedRunsJson_;
+  int cachedRunsLimit_ = 0;
 
-  void appendJsonl(const String& path, const String& line);
+  void invalidateRunsCache() { cachedRunsLimit_ = 0; }
+
+  uint32_t sessionModifiedAt(const String& path);
+  bool appendJsonl(const String& path, const String& line);
   void writeManifest(uint8_t gateNumber, const String& role);
   void writeSyncJson();
   uint32_t loadAndBumpSeq();
   void persistSeq();
   String nextEventId();
-
-  // Tail reading helper: returns last N lines from a JSONL file wrapped in JSON array
-  String tailJsonl(const String& path, int limit);
 
   // Session enumeration: fills `out` with up to `max` session numbers, returns count.
   // When `descending` is true, sorts newest-first; otherwise ascending.

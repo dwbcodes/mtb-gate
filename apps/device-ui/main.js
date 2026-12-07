@@ -5,11 +5,48 @@
 // get a reduced nav (see pageRequiresStart/applyRoleUi).
 
 // PAGE NAVIGATION (hash-based)
-const PAGES = ['results', 'riders', 'files', 'guide', 'config-network', 'config-gate', 'config-reset', 'docs', 'peer-tools'];
+const PAGES = ['results', 'riders', 'files', 'guide', 'config-network', 'config-gate', 'config-storage', 'config-firmware', 'config-reset', 'docs', 'peer-tools'];
 let currentRole = null;
 let currentFilePath = '/';
+let currentFileEntries = [];
+let currentFileListing = 0;
+let currentPreviewPath = null;
+let currentPreviewRequest = 0;
+let deletingFiles = false;
+const selectedFiles = new Set();
+let renderedResults = '';
 // Wall-clock epoch of the device's boot: Date.now() - status.uptimeMs
 let deviceBootEpochMs = null;
+const primaryNav = document.getElementById('primaryNav');
+const menuToggle = document.getElementById('menuToggle');
+const wideNavigation = window.matchMedia('(min-width: 760px)');
+const nativePopover = typeof primaryNav.showPopover === 'function';
+
+function closeNavigation() {
+  if (primaryNav.hasAttribute('popover')) primaryNav.hidePopover();
+  primaryNav.removeAttribute('data-open');
+  if (!nativePopover) menuToggle.setAttribute('aria-expanded', 'false');
+}
+
+function adaptNavigation() {
+  closeNavigation();
+  if (nativePopover && !wideNavigation.matches) primaryNav.setAttribute('popover', 'auto');
+  else primaryNav.removeAttribute('popover');
+}
+
+if (!nativePopover) {
+  menuToggle.addEventListener('click', () => {
+    const open = primaryNav.toggleAttribute('data-open');
+    menuToggle.setAttribute('aria-expanded', String(open));
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !primaryNav.hasAttribute('data-open')) return;
+    closeNavigation();
+    menuToggle.focus();
+  });
+}
+wideNavigation.addEventListener('change', adaptNavigation);
+adaptNavigation();
 
 async function apiJson(path, options = {}) {
   const response = await fetch(path, options);
@@ -38,13 +75,18 @@ function navigateTo(page) {
   });
 
   document.querySelectorAll('.nav-link').forEach(link => {
-    link.classList.toggle('active', link.dataset.page === page);
+    const current = link.dataset.page === page;
+    if (current) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
   });
+  closeNavigation();
 
   if (page === 'docs') {
     loadSelectedDoc();
   } else if (page === 'files') {
     loadFiles(currentFilePath);
+  } else if (page === 'config-firmware') {
+    loadFirmwareStatus();
   } else if (page === 'guide') {
     loadUserGuide();
   }
@@ -84,30 +126,61 @@ function applyRoleUi(role) {
 
 window.addEventListener('hashchange', () => {
   navigateTo(window.location.hash.slice(1));
+  window.scrollTo(0, 0);
 });
 
-document.querySelectorAll('.nav-link, .brand').forEach(link => {
-  link.addEventListener('click', (e) => {
-    const page = link.dataset.page;
-    if (page) {
-      e.preventDefault();
-      window.location.hash = page;
-      navigateTo(page);
+primaryNav.addEventListener('click', (event) => {
+  const link = event.target.closest('.nav-link');
+  if (link?.getAttribute('aria-current') === 'page') closeNavigation();
+});
+
+function nodeConsoleUrl(address) {
+  if (typeof address !== 'string' || address === '0.0.0.0') return '';
+  const octets = address.split('.');
+  return octets.length === 4 && octets.every(octet => /^(?:0|[1-9]\d{0,2})$/.test(octet) &&
+    Number(octet) <= 255) ? 'http://' + address + '/' : '';
+}
+
+let gateConsoleListKey = '';
+
+function renderGateConsoles(status) {
+  const nav = document.getElementById('gateConsoles');
+  const gates = Array.isArray(status.gateConsoles) ? status.gateConsoles : [];
+  nav.hidden = gates.length === 0;
+  document.getElementById('topConnection').parentElement.hidden = !nav.hidden;
+  const key = JSON.stringify([status.gateNumber, gates]);
+  if (key === gateConsoleListKey) return;
+  gateConsoleListKey = key;
+
+  const items = [...gates].sort((a, b) => a.gate - b.gate).map(({ gate, address }) => {
+    const url = nodeConsoleUrl(address);
+    const item = document.createElement(url ? 'a' : 'span');
+    const label = gate === 1 ? 'Start' : gate === 12 ? 'Finish' : String(gate);
+    if (gate === 1) {
+      const flag = document.createElement('span');
+      flag.textContent = '⚑';
+      flag.setAttribute('aria-hidden', 'true');
+      item.appendChild(flag);
     }
+    item.append(label);
+    if (url) {
+      item.href = url;
+      item.setAttribute('aria-label', gate === 1 || gate === 12 ? `${label} Gate console` : `Gate ${gate} console`);
+      if (gate === status.gateNumber) item.setAttribute('aria-current', 'page');
+    }
+    return item;
   });
-});
+  nav.replaceChildren(...items);
+}
 
-// RESULTS PAGE
-async function loadStatus() {
+async function loadStatus(loadResults = true) {
   try {
-    const status = await apiJson('/api/status');
+    const status = await apiJson('/api/status', { cache: 'no-store' });
     // Anchor device uptime to wall-clock time so run timestamps can be displayed
     if (status.uptimeMs != null) deviceBootEpochMs = Date.now() - status.uptimeMs;
     applyRoleUi(status.role);
 
     document.getElementById('deviceLabel').textContent = status.deviceLabel || 'Gate Control';
-    document.getElementById('deviceRole').textContent = (status.role || 'unknown') + ' gate';
-    document.getElementById('topRole').textContent = (status.role || 'unknown') + ' gate';
 
     document.getElementById('statusDeviceId').textContent = status.deviceId;
     document.getElementById('statusMac').textContent = status.mac;
@@ -122,15 +195,20 @@ async function loadStatus() {
     const configured = espNow.configured;
     const connLabel = reachable ? '✓ Connected' : (configured ? '✗ Not reachable' : '— Not configured');
     document.getElementById('statusConnected').textContent = connLabel;
-    const rttLabel = espNow.lastRttMs > 0 ? ` (RTT ${espNow.lastRttMs}ms, ch${espNow.wifiChannel})` : '';
-    document.getElementById('topConnection').textContent = reachable
-      ? 'Peer connected' + rttLabel
+    const topConnection = document.getElementById('topConnection');
+    topConnection.dataset.state = reachable ? 'connected' : (configured ? 'unreachable' : 'unconfigured');
+    topConnection.textContent = reachable
+      ? 'Peer connected'
       : (configured ? 'Peer NOT reachable' : 'No peer configured');
+    renderGateConsoles(status);
+    document.getElementById('resultRtt').textContent = reachable && espNow.lastRttMs != null
+      ? espNow.lastRttMs + ' ms' : '—';
+    document.getElementById('resultChannel').textContent = espNow.wifiChannel ?? '—';
     const peerToolMac = document.getElementById('peerToolMac');
     const peerToolStatus = document.getElementById('peerToolStatus');
     if (peerToolMac) peerToolMac.textContent = espNow.peerMac || 'Not configured';
     if (peerToolStatus) peerToolStatus.textContent = reachable
-      ? 'Connected (RTT ' + espNow.lastRttMs + 'ms)'
+      ? 'Connected (RTT ' + espNow.lastRttMs + 'ms, ch' + espNow.wifiChannel + ')'
       : (configured ? 'Not reachable' : 'Not configured');
 
     // On non-start gates, the peer is the auto-discovered Start Gate.
@@ -148,6 +226,8 @@ async function loadStatus() {
       document.getElementById('connectedStartMac').textContent = espNow.peerMac || 'Not yet discovered';
     }
 
+    if (!loadResults) return;
+
     // Fetch merged results (live queue + persisted); keep existing display on failure
     try {
       const results = await apiJson('/api/results?limit=20');
@@ -159,14 +239,26 @@ async function loadStatus() {
 }
 
 function renderResults(results) {
+  const snapshot = JSON.stringify([currentRole, results]);
+  if (snapshot === renderedResults) return;
+  renderedResults = snapshot;
+
   const container = document.getElementById('attempts');
   container.replaceChildren();
 
   if (results.length === 0) {
-    const p = document.createElement('p');
-    p.style.cssText = 'color: var(--muted); padding: 20px 0; text-align: center;';
-    p.textContent = 'No attempts yet';
-    container.appendChild(p);
+    const empty = document.createElement('div');
+    empty.className = 'results-empty';
+    const title = document.createElement('h3');
+    title.textContent = 'No attempts yet';
+    empty.appendChild(title);
+    if (isStartGate()) {
+      const link = document.createElement('a');
+      link.href = '#riders';
+      link.textContent = 'Register a rider';
+      empty.appendChild(link);
+    }
+    container.appendChild(empty);
     return;
   }
 
@@ -178,12 +270,9 @@ function renderResults(results) {
     const reactionMs = run.reactionMs ?? (run.metrics?.reactionMs ?? null);
     const courseMs = run.courseMs ?? (run.metrics?.courseMs ?? null);
     const falseStart = run.falseStart || false;
-    const startCrossingMs = run.startCrossingMs ?? null;
-    const finishCrossingMs = run.finishCrossingMs ?? null;
 
     container.appendChild(renderAttemptCard(
-      displayName, status, reactionMs, courseMs, falseStart, run.runId, run.live,
-      startCrossingMs, finishCrossingMs
+      displayName, status, reactionMs, courseMs, falseStart, run.runId, run.live
     ));
   }
 }
@@ -198,8 +287,7 @@ function formatSwipeTime(queuedAtMs) {
   return `${hh}:${mm}:${ss}`;
 }
 
-function renderAttemptCard(name, status, reactionMs, courseMs, falseStart, runId, live,
-                          startCrossingMs = null, finishCrossingMs = null) {
+function renderAttemptCard(name, status, reactionMs, courseMs, falseStart, runId, live) {
   const article = document.createElement('article');
   article.className = 'attempt';
 
@@ -207,77 +295,37 @@ function renderAttemptCard(name, status, reactionMs, courseMs, falseStart, runId
   const h3 = document.createElement('h3');
   h3.textContent = name;
   const statusP = document.createElement('p');
-  statusP.textContent = status;
-  if (falseStart) statusP.style.color = '#e74c3c';
+  statusP.textContent = falseStart ? 'False start' : status.replace(/([a-z])([A-Z])/g, '$1 $2');
+  statusP.className = 'attempt-status';
+  if (falseStart) statusP.className += ' attempt-status-penalty';
   info.appendChild(h3);
   info.appendChild(statusP);
 
-  // Gate Time: reaction from GO to start trigger
-  let gateTimeMs = reactionMs;
-  let gateLabel = 'Gate Time';
-  let gateDisplay = formatMs(gateTimeMs);
-  if (falseStart && gateTimeMs != null) {
-    gateDisplay = '+5.000s';
-    gateLabel = 'Penalty';
-  }
-
-  // Course Time: trigger to finish (sensor-to-sensor)
-  const courseDisplay = formatMs(courseMs);
-
-  // Total: with penalty → trigger-to-finish only; without → GO-to-finish
-  let totalMs = null;
-  if (falseStart && courseMs != null) {
-    totalMs = courseMs;
-  } else if (reactionMs != null && courseMs != null) {
-    totalMs = reactionMs + courseMs;
-  }
-
-  // Potential: without penalty → trigger-to-finish; with penalty → GO-to-finish (what it could have been)
-  let potentialMs = null;
-  if (falseStart && reactionMs != null && courseMs != null) {
-    potentialMs = reactionMs + courseMs;
-  } else if (!falseStart && courseMs != null) {
-    potentialMs = courseMs;
-  }
+  const falseStartPenaltyMs = 5000;
+  const gateLabel = falseStart ? 'Penalty' : 'Gate Time';
+  const gateDisplay = falseStart ? `+${formatMs(falseStartPenaltyMs)}` : formatMs(reactionMs);
+  const goToFinishMs = reactionMs != null && courseMs != null ? reactionMs + courseMs : null;
+  const totalMs = falseStart && courseMs != null ? courseMs + falseStartPenaltyMs : goToFinishMs;
+  const potentialMs = falseStart ? goToFinishMs : courseMs;
 
   const metricsDiv = document.createElement('div');
   metricsDiv.className = 'metrics';
-  for (const [label, value, display] of [
-    [gateLabel, gateTimeMs, gateDisplay],
-    ['Course', courseMs, courseDisplay],
-    ['Total', totalMs, formatMs(totalMs)],
-    ['Potential', potentialMs, formatMs(potentialMs)]
+  for (const [label, display] of [
+    [gateLabel, gateDisplay],
+    ['Course', formatMs(courseMs)],
+    ['Total', formatMs(totalMs)],
+    ['Potential', formatMs(potentialMs)]
   ]) {
     const cell = document.createElement('div');
+    if (label === 'Total') cell.className = 'metric-total';
+    if (falseStart && label === 'Penalty') cell.className = 'metric-penalty';
     const span = document.createElement('span');
     span.textContent = label;
     const strong = document.createElement('strong');
     strong.textContent = display;
-    if (falseStart && label === 'Penalty') strong.style.color = '#e74c3c';
     cell.appendChild(span);
     cell.appendChild(strong);
     metricsDiv.appendChild(cell);
-  }
-
-  // Wheel track crossing times (shown only when present)
-  if (startCrossingMs != null || finishCrossingMs != null) {
-    const wheelDiv = document.createElement('div');
-    wheelDiv.className = 'metrics';
-    wheelDiv.style.cssText = 'margin-top:4px;font-size:0.85em;opacity:0.8;';
-    for (const [label, value] of [
-      ['Start crossing', startCrossingMs],
-      ['Finish crossing', finishCrossingMs]
-    ]) {
-      const cell = document.createElement('div');
-      const span = document.createElement('span');
-      span.textContent = label;
-      const strong = document.createElement('strong');
-      strong.textContent = value != null ? formatMs(value) : '—';
-      cell.appendChild(span);
-      cell.appendChild(strong);
-      wheelDiv.appendChild(cell);
-    }
-    article.appendChild(wheelDiv);
   }
 
   // Action buttons
@@ -355,11 +403,10 @@ async function deleteAllResults() {
   }
 }
 
-// AUTO-REFRESH: poll results every 2s when on the results page (paused when tab hidden)
+// Refresh the header on every page and fetch results only when visible.
 setInterval(() => {
   if (document.hidden) return;
-  const page = window.location.hash.slice(1) || 'results';
-  if (page === 'results' || page === '') loadStatus();
+  loadStatus(document.getElementById('page-results').classList.contains('active'));
 }, 2000);
 
 // RIDERS PAGE
@@ -494,13 +541,6 @@ function normalizeUiPath(path) {
   return value || '/';
 }
 
-function parentPath(path) {
-  const normalized = normalizeUiPath(path);
-  if (normalized === '/') return '/';
-  const slash = normalized.lastIndexOf('/');
-  return slash <= 0 ? '/' : normalized.slice(0, slash);
-}
-
 function basename(path) {
   const normalized = normalizeUiPath(path);
   if (normalized === '/') return '/';
@@ -537,56 +577,81 @@ function renderFileBreadcrumbs(path) {
   }
 }
 
-function renderFileList(data) {
-  const list = document.getElementById('fileList');
-  list.replaceChildren();
-
-  const path = normalizeUiPath(data.path || '/');
-  if (path !== '/') {
-    list.appendChild(renderFileRow({
-      name: '..',
-      path: parentPath(path),
-      type: 'dir',
-      size: 0
-    }));
-  }
-
-  const entries = Array.isArray(data.entries) ? data.entries : [];
-  if (entries.length === 0 && path === '/') {
-    const empty = document.createElement('p');
-    empty.className = 'file-empty';
-    empty.textContent = 'LittleFS is empty.';
-    list.appendChild(empty);
-    return;
-  }
-
-  for (const entry of entries) {
-    list.appendChild(renderFileRow(entry));
-  }
+function updateFileSelection() {
+  const checkboxes = [...document.querySelectorAll('#fileList input[type="checkbox"]')];
+  const selected = checkboxes.filter((checkbox) => checkbox.checked).length;
+  const all = document.getElementById('selectAllFiles');
+  all.disabled = deletingFiles || checkboxes.length === 0;
+  all.checked = selected > 0 && selected === checkboxes.length;
+  all.indeterminate = selected > 0 && selected < checkboxes.length;
+  const remove = document.getElementById('deleteSelectedFiles');
+  remove.disabled = deletingFiles || selected === 0;
+  remove.textContent = selected > 0 ? `Delete selected (${selected})` : 'Delete selected';
 }
 
-function renderFileRow(entry) {
-  const row = document.createElement('button');
-  row.className = 'file-row';
-  row.type = 'button';
-
-  const name = document.createElement('strong');
-  name.textContent = entry.name || basename(entry.path);
-
-  const meta = document.createElement('span');
-  const isDir = entry.type === 'dir';
-  meta.textContent = isDir ? 'Directory' : formatBytes(entry.size || 0);
-
-  row.appendChild(name);
-  row.appendChild(meta);
-  row.addEventListener('click', () => {
-    if (isDir) {
-      loadFiles(entry.path);
-    } else {
-      viewFile(entry.path);
+function renderFileList() {
+  const list = document.getElementById('fileList');
+  list.replaceChildren();
+  const filter = document.getElementById('fileFilter').value.trim().toLowerCase();
+  const order = document.getElementById('fileSort').value;
+  const entries = currentFileEntries.filter((entry) => entry.name.toLowerCase().includes(filter));
+  entries.sort((first, second) => {
+    if (first.type !== second.type) return first.type === 'dir' ? -1 : 1;
+    if (order === 'date') {
+      const dateDifference = (second.modifiedAt || 0) - (first.modifiedAt || 0);
+      if (dateDifference) return dateDifference;
+      if (first.type === 'dir' && currentFilePath === '/events')
+        return second.name.localeCompare(first.name, undefined, { numeric: true });
     }
+    if (order === 'size' && first.size !== second.size) return second.size - first.size;
+    return first.name.localeCompare(second.name, undefined, { numeric: true });
   });
-  return row;
+
+  if (entries.length === 0) {
+    const cell = list.insertRow().insertCell();
+    cell.colSpan = 5;
+    cell.textContent = filter ? 'No matching items.' : 'This folder is empty.';
+  }
+  entries.forEach((entry) => renderFileRow(list, entry));
+  updateFileSelection();
+}
+
+function renderFileRow(list, entry) {
+  const row = list.insertRow();
+  const selection = row.insertCell();
+  if (entry.deletable) {
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.value = entry.path;
+    checkbox.checked = selectedFiles.has(entry.path);
+    checkbox.disabled = deletingFiles;
+    checkbox.setAttribute('aria-label', 'Select ' + entry.name);
+    checkbox.addEventListener('change', () => {
+      if (checkbox.checked) selectedFiles.add(entry.path);
+      else selectedFiles.delete(entry.path);
+      updateFileSelection();
+    });
+    selection.appendChild(checkbox);
+  }
+
+  const isFolder = entry.type === 'dir';
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'file-name';
+  open.textContent = entry.name;
+  open.addEventListener('click', () => isFolder ? loadFiles(entry.path) : viewFile(entry.path));
+  row.insertCell().appendChild(open);
+  row.insertCell().textContent = entry.modifiedAt ? new Date(entry.modifiedAt * 1000).toLocaleDateString() : '—';
+  row.insertCell().textContent = isFolder ? 'Folder' : formatBytes(entry.size);
+
+  const actions = row.insertCell();
+  if (!isFolder) {
+    const download = document.createElement('a');
+    download.href = '/api/files/download?path=' + encodeURIComponent(entry.path);
+    download.textContent = 'Download';
+    download.setAttribute('aria-label', 'Download ' + entry.name);
+    actions.appendChild(download);
+  }
 }
 
 function formatBytes(bytes) {
@@ -597,35 +662,44 @@ function formatBytes(bytes) {
 }
 
 async function loadFiles(path = currentFilePath) {
+  const loadingId = ++currentFileListing;
   const nextPath = normalizeUiPath(path);
+  if (nextPath !== currentFilePath) document.getElementById('fileFilter').value = '';
   currentFilePath = nextPath;
-  const input = document.getElementById('filePath');
-  if (input) input.value = nextPath;
+  selectedFiles.clear();
+  currentFileEntries = [];
+  document.getElementById('fileList').replaceChildren();
+  document.getElementById('filePath').value = nextPath;
+  updateFileSelection();
   renderFileBreadcrumbs(nextPath);
-  setFilesMessage('Loading...');
+  setFilesMessage('Loading…');
 
   try {
     const data = await apiJson('/api/files?path=' + encodeURIComponent(nextPath));
+    if (loadingId !== currentFileListing) return;
     currentFilePath = normalizeUiPath(data.path || nextPath);
-    if (input) input.value = currentFilePath;
+    document.getElementById('filePath').value = currentFilePath;
     renderFileBreadcrumbs(currentFilePath);
-    renderFileList(data);
-    setFilesMessage((data.entries || []).length + ' item(s)');
+    currentFileEntries = data.entries || [];
+    renderFileList();
+    setFilesMessage(`${currentFileEntries.length} items · ${formatBytes(data.usedBytes)} of ${formatBytes(data.totalBytes)} used`);
   } catch (err) {
-    document.getElementById('fileList').replaceChildren();
-    setFilesMessage('Error: ' + err.message, true);
+    if (loadingId === currentFileListing) setFilesMessage(err.message, true);
   }
 }
 
 async function viewFile(path) {
+  const request = ++currentPreviewRequest;
+  currentPreviewPath = path;
   const viewer = document.getElementById('fileViewer');
   const meta = document.getElementById('fileViewerMeta');
-  viewer.textContent = 'Loading...';
-  meta.textContent = normalizeUiPath(path);
+  viewer.textContent = 'Loading…';
+  meta.textContent = path;
 
   try {
-    const response = await fetch('/api/files/view?path=' + encodeURIComponent(normalizeUiPath(path)));
+    const response = await fetch('/api/files/view?path=' + encodeURIComponent(path));
     const text = await response.text();
+    if (request !== currentPreviewRequest) return;
     if (!response.ok) {
       let message = text;
       try {
@@ -636,26 +710,120 @@ async function viewFile(path) {
     viewer.textContent = text || '(empty file)';
     const size = response.headers.get('X-File-Size');
     const truncated = response.headers.get('X-File-Truncated') === 'true';
-    meta.textContent = normalizeUiPath(path) + (size ? ' · ' + formatBytes(size) : '') + (truncated ? ' · truncated' : '');
+    meta.textContent = path + (size ? ' · ' + formatBytes(size) : '') + (truncated ? ' · preview truncated' : '');
   } catch (err) {
-    viewer.textContent = 'Error: ' + err.message;
+    if (request === currentPreviewRequest) viewer.textContent = err.message;
+  }
+}
+
+async function deleteSelectedFiles() {
+  if (deletingFiles || selectedFiles.size === 0) return;
+  const targets = [...selectedFiles];
+  const label = targets.length === 1 ? basename(targets[0]) : `${targets.length} selected items`;
+  if (!confirm(`Permanently delete ${label}? Selected folders include all their files.`)) return;
+
+  const folder = currentFilePath;
+  deletingFiles = true;
+  renderFileList();
+  const failures = [];
+  for (const path of targets) {
+    try {
+      await apiJson('/api/files?path=' + encodeURIComponent(path), { method: 'DELETE' });
+      if (currentPreviewPath === path || currentPreviewPath?.startsWith(path + '/')) {
+        currentPreviewPath = null;
+        ++currentPreviewRequest;
+        document.getElementById('fileViewerMeta').textContent = 'No file selected';
+        document.getElementById('fileViewer').textContent = 'Select a file to view its contents.';
+      }
+    } catch (err) {
+      failures.push(`${basename(path)} (${err.message})`);
+    }
+  }
+
+  deletingFiles = false;
+  if (folder === currentFilePath) {
+    await loadFiles(folder);
+    if (folder === currentFilePath) {
+      const deleted = targets.length - failures.length;
+      setFilesMessage(failures.length ? `Deleted ${deleted}. Could not delete ${failures.join(', ')}.`
+        : `Deleted ${deleted === 1 ? '1 item' : deleted + ' items'}.`, failures.length > 0);
+    }
+  } else {
+    renderFileList();
+  }
+}
+
+let savedRetentionDays = 0;
+
+function renderStorageConfig(config) {
+  savedRetentionDays = config.retentionDays;
+  const input = document.getElementById('retentionDays');
+  input.value = savedRetentionDays;
+  input.disabled = false;
+  input.readOnly = Boolean(config.managedByStart);
+  document.getElementById('saveStorageConfig').disabled = input.readOnly;
+  document.getElementById('retentionSource').textContent = input.readOnly
+    ? (config.retentionSynced ? 'Managed by the Start Gate.' : 'Waiting for the Start Gate to send the retention setting.')
+    : 'This setting applies to all gates.';
+  renderStorageClockStatus(config.clockReady);
+}
+
+function renderStorageClockStatus(ready) {
+  document.getElementById('storageClockStatus').textContent = ready
+    ? 'Gate clock is set.'
+    : 'Age-based cleanup will start when the gate clock is set.';
+}
+
+async function loadStorageConfig() {
+  const message = document.getElementById('storageMessage');
+  try {
+    const config = await apiJson('/api/config/storage');
+    renderStorageConfig(config);
+    message.textContent = '';
+    if (!config.clockReady) {
+      const synced = await apiJson('/api/storage/clock', jsonOptions('PUT', { unixTime: Math.floor(Date.now() / 1000) }));
+      renderStorageClockStatus(synced.clockReady);
+    }
+  } catch (err) {
+    message.textContent = err.message;
+  }
+}
+
+async function saveStorageConfig(event) {
+  event.preventDefault();
+  const input = document.getElementById('retentionDays');
+  if (input.readOnly) return;
+  const days = input.valueAsNumber;
+  if (days > 0 && (savedRetentionDays === 0 || days < savedRetentionDays) &&
+      !confirm(`Delete dated archived sessions older than ${days} days on all gates? Archives already past this age may be deleted when the setting reaches each gate.`)) return;
+  const message = document.getElementById('storageMessage');
+  const button = document.getElementById('saveStorageConfig');
+  button.disabled = true;
+  try {
+    const config = await apiJson('/api/config/storage', jsonOptions('PUT', { retentionDays: days }));
+    renderStorageConfig(config);
+    message.textContent = days ? 'Retention policy saved for all gates.' : 'Age-based cleanup is off for all gates.';
+  } catch (err) {
+    message.textContent = err.message;
+  } finally {
+    button.disabled = false;
   }
 }
 
 // NETWORK CONFIG PAGE
+let savedStationSsid;
+
 async function loadNetworkConfig() {
   try {
     const config = await apiJson('/api/config');
 
     document.getElementById('apSsid').value = config.deviceId || '';
-    document.getElementById('staSsid').value = config.staSsid || '';
+    savedStationSsid = config.staSsid || '';
+    document.getElementById('staSsid').value = savedStationSsid;
     document.getElementById('wifiChannel').value = config.wifiChannel || 1;
     document.getElementById('peerMac').value = config.peerMac || '';
     document.getElementById('gateNumber').value = String(config.gateNumber ?? 1);
     document.getElementById('countdownSeconds').value = config.countdownSeconds ?? 10;
-    document.getElementById('dualTriggerEnabled').checked = config.dualTriggerEnabled || false;
-    document.getElementById('wheelTrackTimeout').value = config.wheelTrackTimeoutMs ?? 3000;
-    document.getElementById('officialTrigger').value = config.officialTrigger || 'first';
   } catch (err) {
     console.error('Failed to load config:', err);
   }
@@ -673,12 +841,19 @@ async function saveJsonConfig(endpoint, payload, messageElementId, successText, 
 }
 
 async function saveWifiConfig() {
+  const apPassword = document.getElementById('apPassword');
+  const staPassword = document.getElementById('staPassword');
+  const openAccessPoint = document.getElementById('openAccessPoint');
+  const clearStationPassword = document.getElementById('clearStationPassword');
   const config = {
-    apPassword: document.getElementById('apPassword').value,
     staSsid: document.getElementById('staSsid').value,
-    staPassword: document.getElementById('staPassword').value,
     wifiChannel: parseInt(document.getElementById('wifiChannel').value)
   };
+  if (openAccessPoint.checked) config.apPassword = '';
+  else if (apPassword.value) config.apPassword = apPassword.value;
+  if (clearStationPassword.checked) config.staPassword = '';
+  else if (staPassword.value) config.staPassword = staPassword.value;
+  else if (savedStationSsid !== undefined && config.staSsid !== savedStationSsid) config.staPassword = '';
 
   await saveJsonConfig(
     '/api/config/wifi',
@@ -686,8 +861,11 @@ async function saveWifiConfig() {
     'wifiMessage',
     '✓ Saved! Device restarting Wi-Fi...',
     () => {
-      document.getElementById('apPassword').value = '';
-      document.getElementById('staPassword').value = '';
+      savedStationSsid = config.staSsid;
+      apPassword.value = '';
+      staPassword.value = '';
+      openAccessPoint.checked = false;
+      clearStationPassword.checked = false;
     }
   );
 }
@@ -706,14 +884,219 @@ async function savePeerConfig() {
   await saveJsonConfig('/api/config/mac', config, 'peerMessage', '✓ Saved!');
 }
 
-async function saveWheelTrackConfig() {
-  const payload = {
-    enabled: document.getElementById('dualTriggerEnabled').checked,
-    timeoutMs: parseInt(document.getElementById('wheelTrackTimeout').value, 10),
-    officialTrigger: document.getElementById('officialTrigger').value
-  };
-  await saveJsonConfig('/api/config/wheeltrack', payload, 'wheelTrackMessage', '✓ Saved!');
+// FIRMWARE
+let firmwareUploading = false;
+let firmwareFleetStarting = false;
+let firmwareStatusRequest = false;
+let firmwareDeploymentGate = '';
+let firmwareRowsKey = '';
+
+function setFirmwareRowActions(canUpload, canDeploy) {
+  document.querySelectorAll('#firmwareGates .firmware-row-action').forEach(button => {
+    const allowed = button.dataset.firmwareAction === 'upload' ? canUpload : canDeploy;
+    button.disabled = !allowed;
+    button.closest('tr').classList.toggle('firmware-row-clickable', allowed);
+  });
 }
+
+function showFirmwareActionProgress(action, active, value, pending = 'Updating…') {
+  const progress = document.getElementById('firmware' + action + 'Progress');
+  const meter = progress.parentElement;
+  const body = document.getElementById('firmwareGates');
+  const storage = document.getElementById('firmwareProgressStorage');
+  const row = action === 'Upload'
+    ? body.querySelector('[data-firmware-gate="1"]')
+    : body.querySelector(`[data-firmware-gate="${firmwareDeploymentGate}"]`) ||
+      body.querySelector('[data-firmware-stage]') || body.querySelector('[data-firmware-gate]:not([data-firmware-gate="1"])');
+  meter.hidden = !active;
+  const parent = active && row ? row.lastElementChild : storage;
+  if (meter.parentElement !== parent) parent.appendChild(meter);
+  const label = meter.querySelector('span');
+  if (Number.isFinite(value)) {
+    progress.value = Math.min(100, Math.max(0, Math.floor(value)));
+    label.textContent = `${progress.value}%`;
+  } else {
+    progress.removeAttribute('value');
+    label.textContent = pending;
+  }
+  const updating = document.querySelector('.firmware-action-progress:not([hidden])') !== null;
+  document.getElementById('firmwareMessage').classList.toggle('firmware-message-progress', updating);
+}
+
+function renderFirmwareVersions(data) {
+  const gates = [
+    {
+      name: data.controller ? 'Start Gate' : 'This gate',
+      gate: 1,
+      version: data.version,
+      proposedVersion: data.proposedVersion,
+      state: data.installing ? 'Installing' : 'Online',
+      online: true
+    },
+    ...(data.gates || []).map(gate => ({
+      ...gate,
+      name: gate.gate === 12 ? 'Finish Gate' : `Gate ${gate.gate}`
+    }))
+  ];
+  const key = JSON.stringify([data.controller, gates]);
+  if (firmwareRowsKey === key) return;
+  firmwareRowsKey = key;
+  const body = document.getElementById('firmwareGates');
+  const focusedGate = body.contains(document.activeElement) && document.activeElement.matches('.firmware-row-action')
+    ? document.activeElement.closest('tr').dataset.firmwareGate : '';
+  const storage = document.getElementById('firmwareProgressStorage');
+  body.querySelectorAll('.firmware-action-progress').forEach(meter => storage.appendChild(meter));
+  const rows = gates.map(gate => {
+    const row = document.createElement('tr');
+    row.dataset.firmwareGate = gate.gate;
+    if (gate.state === 'Transferring' || gate.state === 'Rebooting') row.dataset.firmwareStage = '';
+    const name = document.createElement('th');
+    name.scope = 'row';
+    if (data.controller) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'firmware-row-action';
+      button.dataset.firmwareAction = gate.gate === 1 ? 'upload' : 'deploy';
+      button.textContent = gate.name;
+      button.setAttribute('aria-label', gate.gate === 1
+        ? 'Start Gate, choose firmware to upload' : `${gate.name}, update all gates`);
+      name.appendChild(button);
+    } else {
+      name.textContent = gate.name;
+    }
+    const consoleUrl = nodeConsoleUrl(gate.wifiIp);
+    if (consoleUrl) {
+      const address = document.createElement('small');
+      const link = document.createElement('a');
+      link.href = consoleUrl;
+      link.textContent = gate.wifiIp;
+      link.setAttribute('aria-label', `Open ${gate.name} at ${gate.wifiIp}`);
+      address.appendChild(link);
+      name.appendChild(address);
+    } else if (gate.wifiPaired && gate.online) {
+      const state = document.createElement('small');
+      state.textContent = 'Paired Wi-Fi offline';
+      name.appendChild(state);
+    }
+    row.appendChild(name);
+
+    for (const [value, empty] of [[gate.version, 'Unknown'], [gate.proposedVersion, '—']]) {
+      const cell = row.insertCell();
+      if (!value) {
+        cell.textContent = empty;
+        continue;
+      }
+      const build = document.createElement('code');
+      build.append(value.slice(0, 8), document.createElement('wbr'), value.slice(8));
+      cell.appendChild(build);
+    }
+    if (gate.version && !gate.online) {
+      const note = document.createElement('small');
+      note.textContent = 'Last reported';
+      row.cells[1].appendChild(note);
+    }
+    row.insertCell().textContent = gate.state;
+    return row;
+  });
+  body.replaceChildren(...rows);
+  if (focusedGate) body.querySelector(`[data-firmware-gate="${focusedGate}"] button`)?.focus();
+}
+
+async function loadFirmwareStatus() {
+  if (firmwareUploading || firmwareStatusRequest) return;
+  firmwareStatusRequest = true;
+  const status = document.getElementById('firmwareMessage');
+  try {
+    const data = await apiJson('/api/firmware/status');
+    if (firmwareUploading) return;
+    renderFirmwareVersions(data);
+    setFirmwareRowActions(data.controller && data.supported && data.trusted && !data.timingActive && !data.active && !firmwareFleetStarting,
+      data.canDeploySaved && !firmwareFleetStarting);
+    showFirmwareActionProgress('Upload', data.installing === true, undefined, 'Restarting…');
+    showFirmwareActionProgress('Deploy', firmwareFleetStarting || data.canPause === true, data.fleetProgress);
+    document.getElementById('firmwareRetry').hidden = !data.canRetry;
+    document.getElementById('firmwarePause').hidden = !data.canPause;
+
+    const message = data.message || (
+      !data.supported ? 'This gate needs the USB migration to the dual-slot flash layout.' :
+      !data.trusted ? 'Provision a firmware signing public key over USB.' :
+      !data.controller ? 'Updates are managed by the Start Gate.' :
+      data.timingActive ? 'An active run must finish before updating.' :
+      data.waitingForFinish ? 'Waiting for the configured Finish Gate to register.' :
+      !data.gates?.length ? 'No other gates have registered yet.' : 'Ready for an update.'
+    );
+    if (status.textContent !== message) status.textContent = message;
+  } catch (err) {
+    setFirmwareRowActions(false, false);
+    status.textContent = `Waiting for the gate to respond. ${err.message}`;
+  } finally {
+    firmwareStatusRequest = false;
+  }
+}
+
+function uploadFirmware(event) {
+  const picker = event.currentTarget;
+  const file = picker.files[0];
+  picker.value = '';
+  if (firmwareUploading || firmwareFleetStarting ||
+      !document.querySelector('#firmwareGates [data-firmware-action="upload"]:enabled')) return;
+  if (!file || !confirm('Install this package on the Start Gate? Timing pauses during the update.')) return;
+
+  firmwareUploading = true;
+  setFirmwareRowActions(false, false);
+  showFirmwareActionProgress('Upload', true, 0);
+  const status = document.getElementById('firmwareMessage');
+  status.textContent = 'Uploading package…';
+
+  const request = new XMLHttpRequest();
+  const form = new FormData();
+  form.append('package', file);
+  request.open('POST', '/api/firmware/update');
+  request.upload.addEventListener('progress', (transfer) => {
+    const value = transfer.lengthComputable ? transfer.loaded * 100 / transfer.total : undefined;
+    showFirmwareActionProgress('Upload', true, value, 'Uploading…');
+  });
+  request.addEventListener('loadend', () => {
+    firmwareUploading = false;
+    if (request.status >= 200 && request.status < 300) {
+      showFirmwareActionProgress('Upload', true, undefined, request.status === 202 ? 'Restarting…' : 'Verifying…');
+      loadFirmwareStatus();
+    } else {
+      showFirmwareActionProgress('Upload', false);
+      let data;
+      try { data = JSON.parse(request.responseText); } catch (_) { /* no JSON from a disconnected gate */ }
+      status.textContent = data?.error || 'The upload did not complete. Refresh the gate status before retrying.';
+    }
+  });
+  request.send(form);
+}
+
+async function firmwareAction(action) {
+  const button = document.getElementById('firmware' + action[0].toUpperCase() + action.slice(1));
+  const starting = action === 'deploy' || action === 'retry';
+  if (button) button.disabled = true;
+  if (starting) {
+    firmwareFleetStarting = true;
+    setFirmwareRowActions(false, false);
+    showFirmwareActionProgress('Deploy', true);
+  }
+  try {
+    await apiJson('/api/firmware/' + action, { method: 'POST' });
+    firmwareFleetStarting = false;
+    await loadFirmwareStatus();
+  } catch (err) {
+    firmwareFleetStarting = false;
+    if (starting) showFirmwareActionProgress('Deploy', false);
+    document.getElementById('firmwareMessage').textContent = err.message;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+setInterval(() => {
+  if (!document.hidden && document.getElementById('page-config-firmware').classList.contains('active'))
+    loadFirmwareStatus();
+}, 2500);
 
 // RESET PAGE
 async function rebootDevice() {
@@ -780,14 +1163,14 @@ async function restoreConfig(file) {
     const wifiPayload = {};
     if (config.staSsid !== undefined) wifiPayload.staSsid = config.staSsid;
     if (config.wifiChannel !== undefined) wifiPayload.wifiChannel = config.wifiChannel;
-    if (config.apPassword !== undefined) wifiPayload.apPassword = config.apPassword;
-    if (config.staPassword !== undefined) wifiPayload.staPassword = config.staPassword;
+    if (typeof config.apPassword === 'string' && config.apPassword !== '***') wifiPayload.apPassword = config.apPassword;
+    if (typeof config.staPassword === 'string' && config.staPassword !== '***') wifiPayload.staPassword = config.staPassword;
 
     if (Object.keys(wifiPayload).length > 0) {
       await apiJson('/api/config/wifi', jsonOptions('PUT', wifiPayload));
     }
 
-    // Apply active baseline-relative sensor calibration and countdown.
+    // Restore the countdown and the legacy pressure sensor setting.
     const timePayload = {};
     if (config.triggerDelta !== undefined) timePayload.triggerDelta = config.triggerDelta;
     if (config.countdownSeconds !== undefined) timePayload.countdownSeconds = config.countdownSeconds;
@@ -796,14 +1179,12 @@ async function restoreConfig(file) {
       await apiJson('/api/config/time', jsonOptions('PUT', timePayload));
     }
 
-    // Apply wheel track config (note: API uses 'enabled'/'timeoutMs', not the export field names)
-    const wheelPayload = {};
-    if (config.dualTriggerEnabled !== undefined) wheelPayload.enabled = config.dualTriggerEnabled;
-    if (config.wheelTrackTimeoutMs !== undefined) wheelPayload.timeoutMs = config.wheelTrackTimeoutMs;
-    if (config.officialTrigger !== undefined) wheelPayload.officialTrigger = config.officialTrigger;
-
-    if (Object.keys(wheelPayload).length > 0) {
-      await apiJson('/api/config/wheeltrack', jsonOptions('PUT', wheelPayload));
+    if (config.retentionDays !== undefined) {
+      const currentStorage = await apiJson('/api/config/storage');
+      if (!currentStorage.managedByStart) {
+        const storage = await apiJson('/api/config/storage', jsonOptions('PUT', { retentionDays: config.retentionDays }));
+        renderStorageConfig(storage);
+      }
     }
 
     // Apply gate/mac config (triggers reboot)
@@ -1027,16 +1408,7 @@ async function testApiEndpoint(endpoint) {
 
 // PEER COMMANDS PAGE
 async function refreshPeerStatus() {
-  try {
-    const status = await apiJson('/api/status');
-    const espNow = status.espNow || {};
-    const peerToolMac = document.getElementById('peerToolMac');
-    const peerToolStatus = document.getElementById('peerToolStatus');
-    if (peerToolMac) peerToolMac.textContent = espNow.peerMac || 'Not configured';
-    if (peerToolStatus) peerToolStatus.textContent = espNow.reachable
-      ? 'Connected (RTT ' + espNow.lastRttMs + 'ms, ch' + espNow.wifiChannel + ')'
-      : (espNow.configured ? 'Not reachable' : 'Not configured');
-  } catch (_) { /* ignore */ }
+  await loadStatus(false);
 
   try {
     const clock = await apiJson('/api/peer/clock');
@@ -1057,12 +1429,13 @@ async function sendPeerCommand(endpoint, button) {
   const resultEl = document.getElementById('peerResult');
 
   resultEl.style.display = 'block';
-  resultEl.textContent = 'Sending...';
+  resultEl.textContent = 'Loading…';
 
   if (button) button.disabled = true;
 
   try {
-    const response = await fetch(endpoint, { method: 'POST' });
+    const method = button?.dataset.peerMethod || 'POST';
+    const response = await fetch(endpoint, { method, cache: 'no-store' });
     const data = await response.json().catch(() => ({}));
     resultEl.textContent = 'HTTP ' + response.status + ' ' + response.statusText + '\n\n' + JSON.stringify(data, null, 2);
     await refreshPeerStatus();
@@ -1084,9 +1457,43 @@ document.getElementById('filePath').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') loadFiles(event.target.value);
 });
 
+document.getElementById('fileFilter').addEventListener('input', () => {
+  selectedFiles.clear();
+  renderFileList();
+});
+document.getElementById('fileSort').addEventListener('change', renderFileList);
+document.getElementById('selectAllFiles').addEventListener('change', (event) => {
+  selectedFiles.clear();
+  if (event.target.checked) {
+    const rows = document.getElementById('fileList').rows;
+    for (const row of rows) {
+      const checkbox = row.querySelector('input[type="checkbox"]');
+      if (checkbox) selectedFiles.add(checkbox.value);
+    }
+  }
+  renderFileList();
+});
+document.getElementById('deleteSelectedFiles').addEventListener('click', deleteSelectedFiles);
+document.getElementById('storageForm').addEventListener('submit', saveStorageConfig);
+
+document.getElementById('firmwareRefresh').addEventListener('click', loadFirmwareStatus);
+document.getElementById('firmwarePackage').addEventListener('change', uploadFirmware);
+document.getElementById('firmwareRetry').addEventListener('click', () => firmwareAction('retry'));
+document.getElementById('firmwarePause').addEventListener('click', () => firmwareAction('pause'));
+document.getElementById('firmwareGates').addEventListener('click', (event) => {
+  if (event.target.closest('a')) return;
+  const row = event.target.closest('tr');
+  const action = row?.querySelector('.firmware-row-action:enabled')?.dataset.firmwareAction;
+  if (action === 'upload') {
+    document.getElementById('firmwarePackage').click();
+  } else if (action === 'deploy' && confirm('Install the Start Gate’s running firmware on all registered gates? Timing pauses during the update.')) {
+    firmwareDeploymentGate = row.dataset.firmwareGate;
+    firmwareAction('deploy');
+  }
+});
+
 document.getElementById('saveWifiConfig').addEventListener('click', saveWifiConfig);
 document.getElementById('savePeerConfig').addEventListener('click', savePeerConfig);
-document.getElementById('saveWheelTrackConfig').addEventListener('click', saveWheelTrackConfig);
 
 document.getElementById('testStatus').addEventListener('click', () => testApiEndpoint('status'));
 document.getElementById('testRiders').addEventListener('click', () => testApiEndpoint('riders'));
@@ -1113,9 +1520,10 @@ if (initialPage && PAGES.includes(initialPage)) {
   navigateTo(initialPage);
 }
 
-loadStatus();
+loadStatus(document.getElementById('page-results').classList.contains('active'));
 loadRiders();
 loadNetworkConfig();
+loadStorageConfig();
 
 Object.assign(globalThis, {
   loadStatus,
