@@ -4,7 +4,7 @@ The Start Gate accepts one signed firmware package from the browser and boots it
 
 ## One-time USB migration
 
-The old 4 MB layout has one app slot. The new layout has two 1.375 MiB app slots and 1.125 MiB for LittleFS. The filesystem moves to a different address, so **export any session files you want to keep and download the config backup from each gate before migrating**. The migration preserves settings and riders in NVS. An old LittleFS image cannot be restored directly into the smaller partition.
+The old 4 MB layout has one app slot. The current layout has two 1.375 MiB app slots and 1.125 MiB for LittleFS. Export any session files you want to keep and download a configuration backup from each gate before migrating. The web backup masks Wi-Fi passwords. Use USB `api config` for a private backup that includes passwords. The migration preserves settings and riders in NVS and relocates LittleFS.
 
 For each gate, connect one USB data cable, check the port with `make devices`, and run:
 

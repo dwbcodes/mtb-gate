@@ -57,7 +57,7 @@ or
 
 1. Configuration saved to NVS
 2. Networking restarted after the response is sent (AP + STA reconfigured); expect a brief disconnect
-3. Non-start gates auto-adopt the start gate's channel from its ESP-Now Ping, so in practice you only need to set the channel on the start gate
+3. Peers adopt the Start Gate’s channel through discovery. Paired peers keep the Start Gate hotspot credentials from USB pairing. Pair them again after changing the Start Gate hotspot password.
 
 ## Serial Equivalent
 

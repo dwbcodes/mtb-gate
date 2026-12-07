@@ -1,8 +1,8 @@
 # MTB Gate
 
-MTB Gate is a monorepo for an MTB standing-start timing system: two or more ESP32 gates (start and finish) communicating over ESP-Now, NFC rider identification, offline-first attempt capture, and AWS-backed results.
+MTB Gate is a monorepo for an MTB standing-start timing system: two or more ESP32 gates (start and finish) communicating over ESP-Now, NFC rider identification, and offline-first attempt capture. A separate simulator, development API, and cloud results UI support cloud integration work.
 
-A rider taps an NFC tag at the start gate, gets a voice/buzzer countdown, and breaks optical beams at the start and finish lines. The start gate displays reaction time from GO to the start beam and course time from the start beam to the finish beam.
+A rider taps an NFC tag at the start gate, hears a buzzer countdown, and breaks optical beams at the start and finish lines. The start gate displays reaction time from GO to the start beam and course time from the start beam to the finish beam.
 
 **Full architecture, build commands, and agent instructions live in [AGENTS.md](AGENTS.md). All other documentation lives in [docs/](docs/README.md).**
 
@@ -51,9 +51,9 @@ Both gates run **identical firmware**. Role, gate number, and peer MAC are runti
 2. Join a gate's Wi-Fi AP — SSID is the device ID (`Gate-<#>-<mac>`, e.g. `Gate-Start-a1b2c3d4e5f6`), default password `changeme123`
 3. Open `http://192.168.4.<gateNumber>/` (a fresh device is gate 1 → `http://192.168.4.1/`)
 4. On the **Gate Config** page set the gate number (1 = start, 2–11 = intermediate, 12 = finish); the device derives its role/ID/label and reboots
-5. Peer MAC can be left empty — the start gate broadcasts a discovery ping every 10 s and gates pair (and adopt the Wi-Fi channel) automatically
+5. Set the Finish Gate MAC on the Start Gate if discovery does not find it. Follow the firmware update guide to pair peers over USB for hotspot access and faster updates.
 
-Timing runs over ESP-Now, independent of any router; Wi-Fi is only for configuration and cloud sync. Runs are captured offline to the device filesystem and uploadable later with idempotent `runId`s.
+Timing runs over ESP-NOW without a router. Paired peers use the Start Gate hotspot for signed firmware downloads and console access. Download local session files from **Monitor → Files**. See the [change log](docs/CHANGELOG.md) for the release history.
 
 ## API-first development
 

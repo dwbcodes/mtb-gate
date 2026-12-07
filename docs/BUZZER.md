@@ -2,10 +2,10 @@
 
 ## Hardware
 
-- **Component**: 85 dB passive buzzer (3.3 V compatible)
+- **Component**: Low-current 3.3 V passive buzzer
 - **Pin**: GPIO 5 (`BUZZER_PIN` in `firmware/gate/src/main.cpp`)
 - **Wiring**: signal wire to GPIO 5, other wire to GND
-- **Resistor**: not needed for most 3.3 V passive buzzers; add 100 Ω if the buzzer draws >20 mA
+- **Driver**: use a transistor or suitable amplifier if the buzzer or speaker requires more current than the GPIO can supply.
 
 ### Pin Selection
 
@@ -15,7 +15,7 @@ GPIO 5 avoids conflicts with:
 
 ## Sound Patterns
 
-Driven via the ESP32 LEDC PWM peripheral (channel 0), not the Arduino `tone()` API. `buzzerTone(freq, durationMs)` is non-blocking: the main loop switches the duty off when `buzzerStopAtMs` passes, keeping the 100 ms run loop responsive.
+Driven via the ESP32 LEDC PWM peripheral (channel 0), not the Arduino `tone()` API. `buzzerTone(freq, durationMs)` is non-blocking: the main loop switches the duty off when `buzzerStopAtMs` passes. The short tag-scan melody plays synchronously.
 
 | Event | Sound |
 |-------|-------|

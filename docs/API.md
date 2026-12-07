@@ -2,7 +2,7 @@
 
 ## Overview
 
-Every gate serves this REST API for configuration, status monitoring, rider management, run results, and peer diagnostics. All endpoints return JSON. Core operations are mirrored as serial console commands for offline/debug use.
+Every gate serves this REST API for configuration, status monitoring, rider management, run results, and peer diagnostics. Most endpoints return JSON. Firmware packages, archives, and file previews use the formats listed below. Core operations are mirrored as serial console commands for offline/debug use.
 
 ## Base URL
 
@@ -10,7 +10,7 @@ Every gate serves this REST API for configuration, status monitoring, rider mana
 http://192.168.4.<gateNumber>/api
 ```
 
-Each gate hosts its own Wi-Fi access point. The SSID always equals the device ID (`Gate-<#>-<mac>`, e.g. `Gate-Start-a1b2c3d4e5f6`); the default password is `changeme123`. The AP IP is `192.168.4.<gateNumber>` — the start gate (gate 1) is `http://192.168.4.1/`. If a station network is configured, the same API is reachable at the gate's station IP.
+Each gate hosts its own Wi-Fi access point. The SSID always equals the device ID (`Gate-<#>-<mac>`, e.g. `Gate-Start-a1b2c3d4e5f6`); the default password is `changeme123`. The standalone AP uses `192.168.4.<gateNumber>`. Paired peers use their gate number as the host ID on the Start Gate subnet and keep a fallback AP at `192.168.5.<gateNumber>`. The API is also available at the gate’s station IP.
 
 ## Authentication
 
@@ -18,7 +18,7 @@ The API accepts requests to the gate's direct IPv4 address. Browser requests mus
 
 ## Content-Type
 
-All requests and responses use `application/json; charset=utf-8`.
+Send JSON for configuration and data writes that take a body. Firmware uploads use `multipart/form-data`. Firmware downloads, file previews, and session downloads use their respective binary or text formats.
 
 ## Response Envelope
 
@@ -51,6 +51,7 @@ Responses are direct JSON (no wrapper). Errors include an `error` field:
 | `GET / PUT` | `/api/config/storage` | Read retention on any gate or set it on the Start Gate (0–3650, 0 disables age-based cleanup) |
 | `PUT` | `/api/config/time` | Countdown and legacy timing fields ([details](API_TIME.md)) |
 | `POST` | `/api/reboot` | Reboot the device |
+| `POST` | `/api/factory-reset` | Clear settings, firmware trust and pairing, riders, and session files, then reboot |
 
 ### Riders
 
@@ -58,7 +59,7 @@ Responses are direct JSON (no wrapper). Errors include an `error` field:
 |--------|------|---------|
 | `GET` | `/api/riders` | List registered riders ([details](API_RIDERS.md)) |
 | `POST` | `/api/riders` | Register/update a rider (upsert by `tagId`) |
-| `DELETE` | `/api/riders` | Remove a rider (`?tagId=` or JSON body) |
+| `DELETE` | `/api/riders` | Remove a rider (`?tagId=` or JSON body) or clear the roster with `{"all":true}` |
 
 ### Runs & Results
 
@@ -67,9 +68,9 @@ Responses are direct JSON (no wrapper). Errors include an `error` field:
 | `GET` | `/api/results?limit=N` | Merged live-queue + persisted runs, newest first (`live` flag per entry) |
 | `POST` | `/api/results` | Start a run for a rider (`{"tagId":"..."}`); start gate only |
 | `POST` | `/api/results/stop` | Cancel the active run |
-| `DELETE` | `/api/results` | Delete a run by `{"runId":"..."}` (live or persisted) |
+| `DELETE` | `/api/results` | Delete a live or persisted run by `{"runId":"..."}` or clear runs with `{"all":true}` |
 | `GET` | `/api/runs?limit=N` | Persisted run summaries (newest first, max 50) |
-| `GET` | `/api/events?limit=N` | Current-session event log (max 50) |
+| `GET` | `/api/events?limit=N` | Recent events from the current session, oldest first within the returned entries (max 50) |
 
 ### Optical Sensor Diagnostics
 

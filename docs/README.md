@@ -22,8 +22,9 @@ These API docs (plus `openapi.json`) are embedded into the firmware by `npm run 
 ## Guides & Hardware
 
 - **[USER_GUIDE.md](USER_GUIDE.md)** — End-user guide: setup, riders, sessions, troubleshooting (embedded in firmware, shown on the device UI's Monitor → User Guide page)
+- **[CHANGELOG.md](CHANGELOG.md)** — Detailed release history and verification
 - **[FIRMWARE_UPDATE.md](FIRMWARE_UPDATE.md)** — USB migration, signed packages, and remote updates
-- **[BACKUP_RESTORE.md](BACKUP_RESTORE.md)** — What the config backup contains (including passwords), restore flows for factory reset and new-hardware scenarios
+- **[BACKUP_RESTORE.md](BACKUP_RESTORE.md)** — Web and USB backups, password handling, and restoration
 - **[RIDER_REGISTRATION.md](RIDER_REGISTRATION.md)** — Registering riders via NFC, API, or serial
 - **[NFC_TROUBLESHOOTING.md](NFC_TROUBLESHOOTING.md)** — PN532 wiring and diagnosis
 - **[BUZZER.md](BUZZER.md)** — Buzzer wiring and countdown audio pattern
@@ -34,7 +35,7 @@ These API docs (plus `openapi.json`) are embedded into the firmware by `npm run 
 ### Connecting to a gate
 
 1. Join the gate's AP: SSID = device ID (`Gate-<#>-<mac>`, e.g. `Gate-Start-a1b2c3d4e5f6`), default password `changeme123`
-2. Open `http://192.168.4.<gateNumber>/` (start gate: `http://192.168.4.1/`)
+2. Open `http://192.168.4.<gateNumber>/` on a standalone gate. On the Start Gate hotspot, use the header links for paired gates. A paired peer’s own fallback AP uses `192.168.5.<gateNumber>`.
 
 ### Serial console (115200 baud)
 
@@ -47,6 +48,6 @@ status | wifi | sensor | reboot | scan=<tagId>
 
 ## Implementation Notes
 
-- **Authentication**: none (closed network); passwords are included in config exports for backup/restore
+- **Local access**: use the gate’s direct IP on a trusted network. Browser requests require the gate’s own origin. Web config exports mask passwords.
 - **Persistence**: config and riders in NVS; events/runs in LittleFS session directories
-- **Limits**: 32 riders, 8 queued runs, 50-entry reads on event/run endpoints
+- **Limits**: 32 riders and one active hardware run. Event and run lists return up to 50 entries.

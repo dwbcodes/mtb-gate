@@ -58,11 +58,11 @@ or
 | 12 | `finish` | `Gate-Finish-<mac>` | `Gate Finish` |
 | other (2–11, 13–254) | `intermediate` | `Gate-<n>-<mac>` | `Gate <n>` |
 
-The AP IP also follows the gate number: `192.168.4.<gateNumber>`.
+The standalone AP uses `192.168.4.<gateNumber>`. A paired peer uses that host number on the default Start Gate subnet and runs its own fallback AP at `192.168.5.<gateNumber>`.
 
 ## Auto-discovery (recommended)
 
-Leave `peerMac` empty on non-start gates. The start gate broadcasts an ESP-Now Ping every 10 seconds; other gates auto-adopt the start gate's MAC (and Wi-Fi channel) on the first Ping they hear and persist it. The start gate likewise auto-registers any responding peer.
+An unpaired peer learns the Start Gate MAC and radio channel from its discovery pings. A peer paired over USB accepts discovery from its paired Start Gate MAC. The Start Gate learns its timing peer from a clock-sync response when the peer MAC is unset. Registered OTA peers use gate numbers 2–12.
 
 ## Serial Equivalent
 

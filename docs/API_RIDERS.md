@@ -91,8 +91,8 @@ Content-Type: application/json
 
 | Field | Type | Required | Constraints |
 |-------|------|----------|-------------|
-| `tagId` | string | Yes | Any length; must be unique per rider |
-| `displayName` | string | Yes | 1–128 characters |
+| `tagId` | string | Yes | Unique per rider. Use up to 23 bytes for peer sync. |
+| `displayName` | string | Yes | Use up to 31 bytes for peer sync. |
 
 ### Response (Success)
 
@@ -185,7 +185,7 @@ Response:
 
 ## DELETE /api/riders
 
-Remove a rider from the roster. The tag ID can be given either as a query parameter (`DELETE /api/riders?tagId=tag-001`) or in a JSON body.
+Remove a rider by tag ID in the query or JSON body. Use `{"all":true}` in the HTTP request body to clear the roster.
 
 ### Request
 
@@ -212,7 +212,7 @@ Content-Type: application/json
 }
 ```
 
-Deleting a tag that does not exist still returns `{"ok":true}` (idempotent delete). The only error is a missing `tagId` (`400`).
+Deleting an unknown tag returns `{"ok":true}`. A request without a tag or the clear-all flag returns HTTP 400.
 
 ### Side Effects
 

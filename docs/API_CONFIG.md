@@ -26,6 +26,7 @@ No body required.
   "finishThreshold": 2.0,
   "line2Threshold": 2.0,
   "triggerDelta": 0.30,
+  "countdownSeconds": 10,
   "wifiChannel": 6,
   "peerMac": "0C:4E:A0:66:A4:14"
 }
@@ -44,6 +45,8 @@ No body required.
 | `staPassword` | string | Always returned as `***` |
 | `startThreshold` / `line2Threshold` / `finishThreshold` | number | Legacy absolute thresholds kept for old backups/test clients; not used by the current trigger logic |
 | `triggerDelta` | number | Legacy pressure sensor setting retained for backup compatibility |
+| `countdownSeconds` | number | Start Gate countdown in seconds (3–30) |
+| `retentionDays` | number | Archive retention in days (0–3650) |
 | `wifiChannel` | number | Wi-Fi/ESP-Now channel (1–13) |
 | `peerMac` | string | Peer gate MAC (`AA:BB:CC:DD:EE:FF`, empty = auto-discover) |
 
@@ -67,4 +70,6 @@ The directly connected USB console includes the saved passwords for a local back
 curl http://192.168.4.1/api/config | jq .
 ```
 
-Use `PUT /api/config/storage` on the Start Gate to save `retentionDays` (0–3650, where 0 disables age-based cleanup). The Start Gate sends its policy over ESP-NOW when saved and during periodic discovery. Other gates return HTTP 403 for writes and report `managedByStart: true` and `retentionSynced` in `GET /api/config/storage`.
+## Storage settings
+
+Use `PUT /api/config/storage` on the Start Gate to save `retentionDays`. A value of 0 disables age-based cleanup. The Start Gate sends its policy over ESP-NOW on save and during periodic discovery. Read `GET /api/config/storage` to check the interval, clock readiness, whether the Start Gate manages it, and whether it has synced for this boot. Peers return HTTP 403 for writes.

@@ -199,6 +199,16 @@ curl $GATE/sessions | jq .
 curl "$GATE/sessions/file?num=3&file=runs.jsonl"
 ```
 
+### Set archive retention on the Start Gate
+
+```sh
+curl -X PUT "$GATE/config/storage" \
+  -H 'Content-Type: application/json' \
+  -d '{"retentionDays":30}'
+```
+
+GET the same path on any gate to inspect the policy, clock, and sync state.
+
 ## Error Handling
 
 ### Detect validation errors
@@ -206,7 +216,7 @@ curl "$GATE/sessions/file?num=3&file=runs.jsonl"
 curl -X PUT $GATE/config/wifi \
   -H 'Content-Type: application/json' \
   -d '{"apPassword":"short"}' | jq '.error'
-# "apPassword must be empty or >=8 chars"
+# "apPassword must be empty or 8-63 bytes"
 ```
 
 ### Check HTTP status code

@@ -17,6 +17,12 @@ No body required.
   "deviceId": "Gate-Start-a1b2c3d4e5f6",
   "deviceLabel": "Gate Start",
   "role": "start",
+  "firmwareVersion": "cd71fe8c324a0b92",
+  "gateNumber": 1,
+  "gateConsoles": [
+    {"gate": 1, "address": "192.168.4.1"},
+    {"gate": 12, "address": "192.168.4.12"}
+  ],
   "mac": "DC:B4:D9:9C:48:EC",
   "uptimeMs": 234567,
   "apSsid": "Gate-Start-a1b2c3d4e5f6",
@@ -57,11 +63,12 @@ No body required.
 | `deviceId` | string | `Gate-<#>-<mac>`; gate 1 renders as `Gate-Start-<mac>` and gate 12 as `Gate-Finish-<mac>`. Derived from gate number + eFuse MAC; also used as the AP SSID |
 | `deviceLabel` | string | Derived label (`Gate Start`, `Gate Finish`, or `Gate <n>`) |
 | `role` | string | `start`, `finish`, or `intermediate` (derived from gate number) |
+| `firmwareVersion` | string | Running build ID |
 | `mac` | string | Device's own Wi-Fi MAC address |
 | `uptimeMs` | number | Milliseconds since boot |
 | `apSsid` | string | Access point SSID (always equals `deviceId`) |
-| `apIp` | string | AP IP: `192.168.4.<gateNumber>` |
-| `staSsid` | string | Configured station network (empty if not configured) |
+| `apIp` | string | Standalone AP at `192.168.4.<gateNumber>` or paired fallback AP at `192.168.5.<gateNumber>` |
+| `staSsid` | string | Configured station network or the paired Start Gate hotspot |
 | `staIp` | string | Station IP (`0.0.0.0` if not connected) |
 | `gateNumber` | number | Local gate number |
 | `gateConsoles[]` | array | Console navigation entries. Each includes a gate number and an IPv4 address when the console can be linked. |

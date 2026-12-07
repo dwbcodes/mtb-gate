@@ -3,12 +3,12 @@
   "info": {
     "title": "MTB Gate REST API",
     "version": "2.0.0",
-    "description": "REST API served by every MTB Gate device for configuration, status,\nrider management, runs/results, peer (ESP-Now) tools,\nand on-device storage. All endpoints return JSON. No authentication\n(closed network). The AP SSID always equals the device ID\n(Gate-<#>-<mac>); the AP IP is 192.168.4.<gateNumber>.\n"
+    "description": "REST API served by every MTB Gate device for configuration, status,\nrider management, results, ESP-NOW peer tools, firmware, and storage.\nUse the gate's direct IPv4 address on a trusted local network. Browser\nrequests use the gate's own origin. A request rejected by the address or\norigin check returns HTTP 403. Most operations return JSON.\nThe AP SSID equals the device ID (Gate-<#>-<mac>). A standalone AP uses\n192.168.4.<gateNumber>. A paired peer has a fallback AP at\n192.168.5.<gateNumber> and a station address on the Start Gate subnet.\n"
   },
   "servers": [
     {
       "url": "http://192.168.4.1/api",
-      "description": "Start gate API (via its Wi-Fi AP; other gates are 192.168.4.<gateNumber>)"
+      "description": "Start Gate API on the default hotspot"
     }
   ],
   "paths": {
@@ -237,6 +237,21 @@
         "x-serial-command": "reboot"
       }
     },
+    "/factory-reset": {
+      "post": {
+        "tags": [
+          "System"
+        ],
+        "summary": "Clear device settings and data, then reboot",
+        "description": "Clears gate settings, firmware trust and pairing, rider data, and LittleFS session files.",
+        "operationId": "postFactoryReset",
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/SuccessResponse"
+          }
+        }
+      }
+    },
     "/riders": {
       "get": {
         "tags": [
@@ -293,8 +308,8 @@
         "tags": [
           "Riders"
         ],
-        "summary": "Remove rider",
-        "description": "tagId may be a query parameter (?tagId=...) or a JSON body field.\nIdempotent \u2014 deleting an unknown tag still returns ok.\n",
+        "summary": "Remove a rider or clear the roster",
+        "description": "tagId may be a query parameter (?tagId=...) or a JSON body field.\nSend {\"all\": true} to clear the roster. Deleting an unknown tag returns ok.\n",
         "operationId": "deleteRiders",
         "parameters": [
           {
@@ -405,7 +420,8 @@
         "tags": [
           "Runs"
         ],
-        "summary": "Delete a run (live or persisted)",
+        "summary": "Delete a run or clear all runs",
+        "description": "Select a live or persisted run by runId, or send {\"all\": true}.",
         "operationId": "deleteResults",
         "requestBody": {
           "required": true,
@@ -416,10 +432,25 @@
                 "properties": {
                   "runId": {
                     "type": "string"
+                  },
+                  "all": {
+                    "type": "boolean",
+                    "enum": [
+                      true
+                    ]
                   }
                 },
-                "required": [
-                  "runId"
+                "anyOf": [
+                  {
+                    "required": [
+                      "runId"
+                    ]
+                  },
+                  {
+                    "required": [
+                      "all"
+                    ]
+                  }
                 ]
               }
             }
@@ -1294,6 +1325,10 @@
             "type": "string",
             "example": "Gate Start"
           },
+          "firmwareVersion": {
+            "type": "string",
+            "description": "Running build ID"
+          },
           "gateNumber": {
             "type": "integer",
             "example": 1
@@ -1573,6 +1608,12 @@
             "maximum": 3650,
             "description": "0 disables age-based archive cleanup"
           },
+          "countdownSeconds": {
+            "type": "integer",
+            "minimum": 3,
+            "maximum": 30,
+            "description": "Start Gate countdown in seconds"
+          },
           "deviceId": {
             "type": "string",
             "example": "Gate-Start-a1b2c3d4e5f6",
@@ -1655,7 +1696,7 @@
         "properties": {
           "apPassword": {
             "type": "string",
-            "description": "Empty (open AP) or >= 8 chars"
+            "description": "Empty for open AP or a password of 8\u201363 bytes"
           },
           "staSsid": {
             "type": "string",
@@ -1774,10 +1815,25 @@
           "tagId": {
             "type": "string",
             "example": "04AB12CD"
+          },
+          "all": {
+            "type": "boolean",
+            "enum": [
+              true
+            ]
           }
         },
-        "required": [
-          "tagId"
+        "anyOf": [
+          {
+            "required": [
+              "tagId"
+            ]
+          },
+          {
+            "required": [
+              "all"
+            ]
+          }
         ]
       }
     },
